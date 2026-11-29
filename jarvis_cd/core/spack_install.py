@@ -4242,9 +4242,11 @@ def mpi_environment(record: Mapping[str, Any]) -> Dict[str, str]:
         return {}
     name = str(first.get("name"))
     version = first.get("version")
+    spec_hash = first.get("hash")
     environment = {
         "JARVIS_MPI_NAME": name,
-        "JARVIS_MPI_SPEC": f"{name}{'@' + str(version) if version else ''}/{first.get('hash')}",
+        "JARVIS_MPI_SPEC": (f"{name}{'@' + str(version) if version else ''}"
+                            f"{'/' + str(spec_hash) if spec_hash else ''}"),
     }
     if name in MPI_EXEC_TYPES:
         environment["JARVIS_MPI_TYPE"] = MPI_EXEC_TYPES[name]

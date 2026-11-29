@@ -1822,7 +1822,7 @@ def site_run(ppl, pkg_list: Sequence[Mapping[str, Any]], context, mode: str) -> 
     The copy :func:`verify_site_choices` loaded is reused; one that does not
     load is the ``failure`` record of that load.
     """
-    from jarvis_cd.core.installer import apply_env_delta
+    from jarvis_cd.core.installer import apply_env_delta, apply_mpi_env, pipeline_mpi_env
     from jarvis_cd.core.method_install import package_id
 
     result: Dict[str, Any] = {"method": METHOD, "mode": mode, "status": "satisfied",
@@ -1849,4 +1849,25 @@ def site_run(ppl, pkg_list: Sequence[Mapping[str, Any]], context, mode: str) -> 
             "modules": list(site.get("modules") or []), "prefix": site.get("prefix"),
             "env_changed": changed,
         }
+    mpi_env = pipeline_mpi_env(ppl, context) if result["status"] == "satisfied" else {}
+    if mpi_env and env is not None:
+        # the MPI the copy was built with, as a Spack install of it would say
+        apply_mpi_env(env, mpi_env)
+        context.log(f"[{_utc_now()}] MPI {mpi_env.get('JARVIS_MPI_SPEC')} "
+                    f"({mpi_env.get('JARVIS_MPI_TYPE', 'probe')})\n")
+    result["mpi_env"] = mpi_env or None
     return result
+
+
+def site_mpi_packages(ppl) -> Dict[str, Dict[str, Any]]:
+    """Install-record entries for the ``site`` packages whose copy's MPI is known."""
+    from jarvis_cd.core.installer import Installer
+
+    entries: Dict[str, Dict[str, Any]] = {}
+    for pkg_def in list(getattr(ppl, "packages", []) or []):
+        if Installer._resolve_install_method(ppl, dict(pkg_def)) != METHOD:
+            continue
+        mpi = (site_of(pkg_def).get("implies") or {}).get("mpi")
+        if isinstance(mpi, Mapping) and mpi.get("name"):
+            entries[pkg_key(pkg_def)] = {"status": "satisfied", "mpi": dict(mpi)}
+    return entries

@@ -214,6 +214,10 @@ class Installer(ABC):
             context = install_context_for(ppl, mode)
             context.open()
             owns_context = True
+        if context is not None and captured_keys:
+            # the Spack packages the capture loaded count toward the pipeline's MPI
+            setattr(context, "spack_packages",
+                    dict(report["installers"]["spack"].get("packages") or {}))
         failure: Optional[InstallFailed] = None
         held_questions: List[Dict[str, Any]] = []
         try:
@@ -687,7 +691,6 @@ class SpackInstaller(Installer):
         from jarvis_cd.core.environment import EnvironmentManager
         from jarvis_cd.core.spack_install import (
             InstallFailed,
-            mpi_environment,
             run_spack_install,
             spack_env_enabled,
         )
@@ -772,7 +775,7 @@ class SpackInstaller(Installer):
             )
             load_seconds = round(time.monotonic() - loaded, 3)
             print(f"SpackInstaller: merged {len(spack_env)} env vars from spack load")
-            mpi_env = mpi_environment(record)
+            mpi_env = pipeline_mpi_env(ppl, context, record["packages"])
             filtered = _filtered_env(base_env)
             _apply_spack_env(ppl, filtered, _env_delta(filtered, spack_env), mpi_env)
             if mpi_env:
@@ -1293,17 +1296,42 @@ def _apply_spack_env(ppl, base: Dict[str, str], delta: Dict[str, Any],
     for name, value in base.items():
         ppl.env.setdefault(name, value)
     apply_env_delta(ppl.env, delta)
+    apply_mpi_env(ppl.env, mpi_env)
+
+
+def apply_mpi_env(env: Dict[str, str], mpi_env: Mapping[str, str]) -> None:
+    """Replace ``env``'s ``JARVIS_MPI_*`` with ``mpi_env``; its prefix's ``bin`` goes first on PATH."""
     for name in ("JARVIS_MPI_NAME", "JARVIS_MPI_SPEC", "JARVIS_MPI_TYPE",
                  "JARVIS_MPI_PREFIX"):
-        ppl.env.pop(name, None)
-    ppl.env.update(mpi_env)
+        env.pop(name, None)
+    env.update(mpi_env)
     prefix = mpi_env.get("JARVIS_MPI_PREFIX")
     if prefix:
         # Externals (site MPIs) are not put on PATH by spack load.
         mpi_bin = os.path.join(prefix, "bin")
-        path = [p for p in ppl.env.get("PATH", "").split(os.pathsep) if p]
+        path = [p for p in env.get("PATH", "").split(os.pathsep) if p]
         if mpi_bin not in path:
-            ppl.env["PATH"] = os.pathsep.join([mpi_bin, *path])
+            env["PATH"] = os.pathsep.join([mpi_bin, *path])
+
+
+def pipeline_mpi_env(ppl, context, spack_packages: Optional[Mapping[str, Any]] = None
+                     ) -> Dict[str, str]:
+    """``JARVIS_MPI_*`` for the MPI the pipeline's packages use.
+
+    The packages are this install's Spack record entries (``spack_packages``,
+    kept on ``context`` for the installers that run after) and each ``site``
+    package whose copy's MPI is known, so a site copy tells launchers its MPI
+    as a Spack install of it would. Packages that disagree set none.
+    """
+    from jarvis_cd.core.site_copies import site_mpi_packages
+    from jarvis_cd.core.spack_install import mpi_environment
+
+    known = getattr(context, "spack_packages", None)
+    if not isinstance(known, dict):
+        known = {}
+        setattr(context, "spack_packages", known)
+    known.update(spack_packages or {})
+    return mpi_environment({"packages": {**site_mpi_packages(ppl), **known}})
 
 
 def write_spack_env_capture(ppl, pkg_list, *, base_env, spack_env, mpi_env, hashes,

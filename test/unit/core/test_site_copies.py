@@ -661,6 +661,33 @@ class TestSiteMethod(_Case):
         self.assertEqual(issue['site']['modules'], ['openmpi/5.0.5-x2kvx5l', 'ior/3.3.0-fihmxeb'])
         self.assertNotIn('jarvis ppl', issue['question'])
 
+    def test_a_copy_whose_mpi_is_known_tells_the_launchers_that_mpi(self):
+        out = env0({'PATH': '/usr/bin'}) + '\0@@SPLIT@@\0' + env0({'PATH': '/ior/bin:/usr/bin'})
+        package = self.site_pkg()
+        mpi = {'name': 'openmpi', 'version': '5.0.5', 'hash': 'og56sxz', 'prefix': str(self.tmp)}
+        package['config']['install_site']['implies'] = {'mpi': mpi}
+        unknown = self.site_pkg()
+        unknown['pkg_id'] = 'other'
+        ppl = FakePipeline(self.jarvis, [package, unknown])
+        installer = SiteInstaller()
+        installer.context = cast(Any, self.context())
+        with mock.patch.object(sc._stall, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, out, '')):
+            result = installer.check(ppl, ppl.packages)
+        expected = {'JARVIS_MPI_NAME': 'openmpi', 'JARVIS_MPI_SPEC': 'openmpi@5.0.5/og56sxz',
+                    'JARVIS_MPI_TYPE': 'openmpi', 'JARVIS_MPI_PREFIX': str(self.tmp)}
+        self.assertEqual(result['mpi_env'], expected)
+        self.assertEqual({k: v for k, v in ppl.env.items() if k.startswith('JARVIS_MPI_')},
+                         expected)
+        self.assertEqual(ppl.env['PATH'].split(os.pathsep)[0], os.path.join(str(self.tmp), 'bin'))
+        ppl.env = {'PATH': '/usr/bin'}
+        unknown['config']['install_site']['implies'] = {'mpi': {**mpi, 'hash': 'zzzzzzz'}}
+        with mock.patch.object(sc._stall, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, out, '')):
+            result = installer.check(ppl, ppl.packages)
+        self.assertIsNone(result['mpi_env'])
+        self.assertNotIn('JARVIS_MPI_SPEC', ppl.env)
+
     def test_install_modules_in_the_config(self):
         site = sc.site_of({'config': {'install_method': 'site',
                                       'install_modules': 'gcc/12 hdf5/1.14',
