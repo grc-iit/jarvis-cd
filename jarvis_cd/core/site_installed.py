@@ -2,13 +2,18 @@
 
 Each Spack JARVIS finds lists its installed specs (``spack find``), and the
 module system lists its modules (its own record, the one site copies read).
-A caller finds an existing install here; a package then names it in
+They are written whole to a JSON Lines file in the site home, which the
+section names with its format, digest and counts.
+A caller finds an existing install there; a package then names it in
 ``install_query``, and the site-copy question offers the matching installs
 (or, in a Spack JARVIS keeps in its own site home, Spack's reuse answers).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
@@ -16,6 +21,12 @@ from typing import Any, Dict, List, Mapping, Sequence
 from jarvis_cd.core.issues import make_jarvis_issue
 
 SCHEMA = "jarvis.site-installed.v1"
+FILE_NAME = "installed.jsonl"
+FORMAT = ("JSON Lines: one JSON object per line, every line whole. kind spack_spec is "
+          "one installed spec of the Spack at spack_root (hash, name, version, namespace, "
+          "prefix, variants, explicit); kind module is one module of the module system "
+          "(system, module, package, version, module_file, load_first, spack_hash7). "
+          "spack[] and modules give the counts and where each was read")
 _FIELDS = ("hash", "name", "version", "namespace", "prefix", "variants")
 _FORMAT = "\t".join("{%s}" % field for field in _FIELDS)
 
@@ -88,18 +99,55 @@ def site_modules(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
     return found
 
 
+def _write(path: Path, lines: List[str]) -> Dict[str, Any]:
+    data = "".join(line + "\n" for line in lines).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{os.getpid()}")
+    partial.write_bytes(data)
+    os.replace(partial, path)
+    return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+            "lines": len(lines)}
+
+
 def site_installed(spacks: Sequence[Mapping[str, Any]], build: Sequence[Mapping[str, Any]],
                    issues: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """``installed``: every Spack's installed specs (``build`` first) and the modules.
+    """``installed``: counts per Spack and module system, and the file listing them all.
 
-    ``build`` are the Spacks JARVIS builds with, each with where that came from.
+    Every installed spec of every Spack (``build`` first) and every module is
+    one line of ``<site home>/installed.jsonl``; the section names that file
+    and its format. ``build`` are the Spacks JARVIS builds with, each with
+    where that came from.
     """
+    from jarvis_cd.util.site_state import site_home
+
     seen: set = set()
     listed: List[Dict[str, Any]] = []
+    lines: List[str] = []
     builds = {str(item["root"]) for item in build}
     for item in [*build, *spacks]:
         if str(item["root"]) in seen:
             continue
         seen.add(str(item["root"]))
-        listed.append(spack_specs(item, str(item["root"]) in builds, issues))
-    return {"schema_version": SCHEMA, "spack": listed, "modules": site_modules(issues)}
+        entry = spack_specs(item, str(item["root"]) in builds, issues)
+        specs = entry.pop("specs")
+        entry["spec_count"] = len(specs)
+        lines.extend(sorted(json.dumps({"kind": "spack_spec", "spack_root": entry["root"],
+                                        **spec}, sort_keys=True) for spec in specs))
+        listed.append(entry)
+    modules = site_modules(issues)
+    found = modules.pop("modules")
+    modules["module_count"] = len(found)
+    lines.extend(sorted(json.dumps({"kind": "module", "system": modules["system"], **module},
+                                   sort_keys=True) for module in found))
+    path = site_home() / FILE_NAME
+    section: Dict[str, Any] = {"schema_version": SCHEMA, "file": str(path), "format": FORMAT}
+    try:
+        section.update(_write(path, lines))
+    except OSError as error:
+        section["file"] = None
+        section["error"] = {"path": str(path), "output": str(error)}
+        issues.append(make_jarvis_issue(
+            kind="site_installed_unwritable", subject="installed", identity={"path": str(path)},
+            message=f"JARVIS could not write {path}: {error}", details=section["error"]))
+    section.update({"spack": listed, "modules": modules})
+    return section

@@ -136,9 +136,27 @@ The `mpi` block:
 | `note` | a sentence explaining `choice_needed` when it is `true` |
 | `spack_error` | set when Spack itself failed |
 
-The `installed` block (`schema_version` `jarvis.site-installed.v1`) lists
+The `installed` block (`schema_version` `jarvis.site-installed.v1`) says
 what is installed, whole and uncut, so a package can name an install that
-already exists instead of building it again.
+already exists instead of building it again. Every installed spec and every
+module is one line of `installed.jsonl` in JARVIS's site home, which each
+`sched info` rewrites. The block holds that file and the counts:
+
+| Field | Meaning |
+|-------|---------|
+| `file` | the absolute path of the file (`null` when it could not be written: then `error` and a `site_installed_unwritable` issue say why) |
+| `format` | a sentence naming the format and the fields of each line |
+| `sha256`, `bytes`, `lines` | the file's digest, size and line count |
+| `spack[]`, `modules` | each Spack root and the module system, with counts |
+
+Each line of the file is one JSON object. `kind` `spack_spec` is one
+installed spec: `spack_root`, then `hash`, `name`, `version`, `namespace`,
+`prefix`, `variants` (as `spack find` prints them) and `explicit` (installed
+on its own, not only as a dependency). `kind` `module` is one module:
+`system`, `module`, `package`, `version`, `module_file`, `load_first` (the
+modules it needs loaded first) and `spack_hash7` (the Spack hash in its path,
+when a Spack wrote it). A line search such as `grep '"name": "openems"'`
+returns whole records.
 
 `spack[]` has one entry per Spack root: first the Spack JARVIS builds with,
 then every other Spack JARVIS finds on the site (the same list as
@@ -149,7 +167,7 @@ then every other Spack JARVIS finds on the site (the same list as
 | `root`, `version`, `source` | the Spack root, its version, and where JARVIS found it |
 | `builds_with` | `true` for the Spack JARVIS builds with (the environment's, or the site's recorded `spack` answer) |
 | `command` | the `spack find` that was read |
-| `specs[]` | every installed spec: `hash`, `name`, `version`, `namespace`, `prefix`, `variants` (as `spack find` prints them) and `explicit` (installed on its own, not only as a dependency) |
+| `spec_count` | how many of the file's `spack_spec` lines are this root's |
 | `error` | why the root could not be read (also a `site_installed_unreadable` issue) |
 
 `modules` is the module system's record:
@@ -158,7 +176,7 @@ then every other Spack JARVIS finds on the site (the same list as
 |-------|---------|
 | `system`, `modulepath` | `Lmod`, `Environment Modules` or `null`, and the login `MODULEPATH` |
 | `record` | the command the record came from |
-| `modules[]` | every module: `module`, `package`, `version`, `module_file`, `load_first` (the modules it needs loaded first) and `spack_hash7` (the Spack hash in its path, when a Spack wrote it) |
+| `module_count` | how many `module` lines the file holds |
 
 To reuse an install, set the package's `install_query` to its name and
 version. The [`site_copy`

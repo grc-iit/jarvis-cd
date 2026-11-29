@@ -14,8 +14,9 @@ so it is safe on a login node:
 * ``account``: what jarvis would submit with (``SBATCH_ACCOUNT``...);
 * ``mpi``: the Spack MPI candidates the installer would offer, the MPI
   launchers jarvis supports, and ``mpiexec`` on PATH;
-* ``installed``: what the site already has installed, every Spack's installed
-  specs and the module system's modules (:mod:`jarvis_cd.core.site_installed`);
+* ``installed``: what the site already has installed: every Spack's installed
+  specs and the module system's modules, written whole to a JSON Lines file
+  the section names (:mod:`jarvis_cd.core.site_installed`);
 * ``net``: the resource graph's effective data/control network;
 * ``site_skills``: the skills stored next to the graph.
 
