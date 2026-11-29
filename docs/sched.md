@@ -25,11 +25,19 @@ jarvis sched info --provider slurm +no_mpi +json
 
 It runs only light, short reads, so it is safe on a login node: on Slurm
 `sinfo` and `scontrol show partition -o`; on PBS `qstat -Qf` and `qstat -Bf`;
-on LSF `bqueues -l` and `bparams`; on Flux `flux queue list`. It also runs one
-`spack find` (kept to the MPI providers) and
-`spack config get packages`, plus file reads of the resource graph and the
+on LSF `bqueues -l` and `bparams`; on Flux `flux queue list`. It also runs
+`spack find` (once kept to the MPI providers, then once per Spack root for
+`installed`) and `spack config get packages`, reads the module system's
+record (Lmod's spider record, else Environment Modules' `module -t avail`),
+plus file reads of the resource graph and the
 site skills. It never submits, concretizes or builds. A missing piece
 becomes an entry in `issues`, never a failure, and the command exits `0`.
+
+When the environment names no Spack (`JARVIS_SPACK_ROOT`, `SPACK_ROOT`,
+`spack` on `PATH`), `sched info` replays the site's recorded `spack` answer
+from `JARVIS_SPACK_DECISIONS`, as an install does, and uses that root for
+the whole document. So `spack_missing` is raised only when an install would
+raise it too.
 
 ### The document
 
@@ -44,6 +52,7 @@ becomes an entry in `issues`, never a failure, and the command exits `0`.
 | `account` | the submit defaults set in the environment: `SBATCH_ACCOUNT`, `SLURM_ACCOUNT`, `SBATCH_QOS`, `SBATCH_PARTITION`, `PBS_ACCOUNT`, `LSB_DEFAULTPROJECT` |
 | `partitions[]` | see below |
 | `mpi` | see below (absent with `+no_mpi`) |
+| `installed` | what the site already has installed: every Spack's installed specs and the module system's modules, see below |
 | `net` | the resource graph's network: `graph`, `site_graph`, `present`, `form` (`v1`, `legacy_list`, `unreadable`, `absent`), `effective` (`data` and `control`), `override`, `collected_at`, `collected_in`, `legacy` (a legacy list as read) and `error` (why it is unreadable) (see [resource-graph-network.md](resource-graph-network.md)) |
 | `cpu` | the resource graph's `cpu` section (`jarvis.resource-graph.cpu.v1`): the topology the collector read on each node it ran on, or `null` before a collection (see [Whole cores per rank](scheduler.md#whole-cores-per-rank)) |
 | `site_skills[]` | the site's skills: `name`, `description`, `path`, `sha256`, `source` (`site` when the site publishes it beside its graph, `jarvis` for JARVIS's own; see [site-skills.md](site-skills.md)) |
@@ -126,6 +135,37 @@ The `mpi` block:
 | `choice_needed` | always present: `true` when there is more than one candidate, so an install will ask unless a package or a recorded answer pins one |
 | `note` | a sentence explaining `choice_needed` when it is `true` |
 | `spack_error` | set when Spack itself failed |
+
+The `installed` block (`schema_version` `jarvis.site-installed.v1`) lists
+what is installed, whole and uncut, so a package can name an install that
+already exists instead of building it again.
+
+`spack[]` has one entry per Spack root: first the Spack JARVIS builds with,
+then every other Spack JARVIS finds on the site (the same list as
+`spack_missing`'s `site_spacks[]`).
+
+| Field | Meaning |
+|-------|---------|
+| `root`, `version`, `source` | the Spack root, its version, and where JARVIS found it |
+| `builds_with` | `true` for the Spack JARVIS builds with (the environment's, or the site's recorded `spack` answer) |
+| `command` | the `spack find` that was read |
+| `specs[]` | every installed spec: `hash`, `name`, `version`, `namespace`, `prefix`, `variants` (as `spack find` prints them) and `explicit` (installed on its own, not only as a dependency) |
+| `error` | why the root could not be read (also a `site_installed_unreadable` issue) |
+
+`modules` is the module system's record:
+
+| Field | Meaning |
+|-------|---------|
+| `system`, `modulepath` | `Lmod`, `Environment Modules` or `null`, and the login `MODULEPATH` |
+| `record` | the command the record came from |
+| `modules[]` | every module: `module`, `package`, `version`, `module_file`, `load_first` (the modules it needs loaded first) and `spack_hash7` (the Spack hash in its path, when a Spack wrote it) |
+
+To reuse an install, set the package's `install_query` to its name and
+version. The [`site_copy`
+question](pipeline_tests.md#site-copies-before-a-spack-build-site_copy)
+offers every matching install of a site Spack or module, and its recorded
+answer loads that install with no build. A Spack JARVIS keeps in its own
+site home is not asked about: Spack's reuse answers from it.
 
 ### Issues
 

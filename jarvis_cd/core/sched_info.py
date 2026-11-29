@@ -14,6 +14,8 @@ so it is safe on a login node:
 * ``account``: what jarvis would submit with (``SBATCH_ACCOUNT``...);
 * ``mpi``: the Spack MPI candidates the installer would offer, the MPI
   launchers jarvis supports, and ``mpiexec`` on PATH;
+* ``installed``: what the site already has installed, every Spack's installed
+  specs and the module system's modules (:mod:`jarvis_cd.core.site_installed`);
 * ``net``: the resource graph's effective data/control network;
 * ``site_skills``: the skills stored next to the graph.
 
@@ -109,13 +111,51 @@ def mpi_facts(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
     return document
 
 
+def build_spacks(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The Spack JARVIS builds with, resolved as an install resolves it.
+
+    Without one in the environment, the site's recorded ``spack`` answer
+    (``JARVIS_SPACK_DECISIONS``) becomes this process's ``JARVIS_SPACK_ROOT``,
+    as an install replays it, so the MPI read and ``spack_missing`` agree
+    with what a job uses.
+    """
+    from jarvis_cd.core.issues import make_jarvis_issue
+    from jarvis_cd.core.spack_install import (
+        Decisions,
+        _resolved_spack_root,
+        recorded_spack_root,
+        spack_checkout_version,
+        spack_unavailable_reason,
+    )
+
+    configured = os.environ.get("JARVIS_SPACK_DECISIONS", "").strip()
+    source = "environment"
+    if spack_unavailable_reason() is not None and configured:
+        source = f"the site's recorded answer `spack` ({configured})"
+        try:
+            recorded = recorded_spack_root(Decisions(Path(configured)))
+        except (OSError, ValueError) as error:
+            issues.append(make_jarvis_issue(
+                kind="decisions_unreadable", subject="spack", identity={"path": configured},
+                message=f"{configured}: {str(error)[:512]}"))
+            recorded = None
+        if recorded is not None and (recorded / "bin" / "spack").is_file():
+            os.environ["JARVIS_SPACK_ROOT"] = str(recorded)
+    root = _resolved_spack_root() if spack_unavailable_reason() is None else None
+    return ([] if root is None else
+            [{"root": str(root), "version": spack_checkout_version(root), "source": source}])
+
+
 def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool = True,
                extra_issues: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     from jarvis_cd.core.issues import make_jarvis_issue
     from jarvis_cd.core.queues import QUEUE_READERS
     from jarvis_cd.core.scheduler import SUPPORTED_SCHEDULERS as _SCHEDULERS
+    from jarvis_cd.core.site_installed import site_installed
+    from jarvis_cd.core.spack_install import discover_site_spacks
 
     issues: List[Dict[str, Any]] = list(extra_issues or [])
+    build = build_spacks(issues)
     chosen = (provider or "").strip().lower() or detect_provider()
     document: Dict[str, Any] = {
         "schema_version": SCHED_INFO_SCHEMA,
@@ -164,6 +204,7 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
                 message=f"{chosen} reported no partitions", identity={"provider": chosen}))
     if include_mpi:
         document["mpi"] = mpi_facts(issues)
+    document["installed"] = site_installed(discover_site_spacks(), build, issues)
     try:
         from jarvis_cd.core.resource_graph import ResourceGraphManager
 

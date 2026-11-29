@@ -3971,6 +3971,13 @@ class JarvisCLI(ArgParse):
             mpi = document.get("mpi") or {}
             for candidate in mpi.get("spack_candidates") or []:
                 print(f"  mpi: {candidate['id']} {candidate['constraint']} {candidate['prefix']}")
+            installed = document.get("installed") or {}
+            for spack in installed.get("spack") or []:
+                print(f"  installed: {len(spack['specs'])} spec(s) in Spack {spack['root']}"
+                      + (" (JARVIS builds with it)" if spack["builds_with"] else ""))
+            modules = installed.get("modules") or {}
+            print(f"  installed: {len(modules.get('modules') or [])} module(s) "
+                  f"({modules.get('system') or 'no module system'})")
             data = ((document.get("net") or {}).get("effective") or {}).get("data") or {}
             print(f"  net data: {data.get('cidr')} iface={data.get('interface')}")
             for skill in document.get("site_skills") or []:
