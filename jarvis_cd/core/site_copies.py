@@ -826,7 +826,55 @@ def _run_spack(executable: str, args: Sequence[str], root: Any = None) -> Tuple[
     if stalled is not None:
         return completed.returncode, ((completed.stderr or "") + (completed.stdout or "")
                                       + f"\n{stalled}\n")
+    if completed.returncode != 0:
+        return completed.returncode, (completed.stderr or "") + (completed.stdout or "")
     return completed.returncode, completed.stdout or ""
+
+
+def registered_namespaces(executable: str, root: Any = None) -> Optional[set]:
+    """The repo namespaces the Spack at ``root`` has configured (None if unknown)."""
+    rc, output = _run_spack(executable, ["repo", "list"], root)
+    if rc != 0:
+        return None
+    return {parts[0] for parts in (line.split() for line in output.splitlines())
+            if len(parts) >= 2 and parts[1].startswith("/")}
+
+
+def spack_load_scope(prefix: Any, spack_hash: str, registered: Optional[set]
+                     ) -> Optional[str]:
+    """The config scope JARVIS loads a site Spack install through, or None.
+
+    An install built from a recipe repo the site Spack no longer configures
+    (``Unknown namespace``) still carries that repo, archived by Spack in
+    ``<prefix>/.spack/repos/<namespace>``. JARVIS writes a ``repos.yaml``
+    naming those archived repos into a scope of its own and passes it with
+    ``spack -C`` for that one command; the person's Spack config is never
+    written. None when every namespace is configured (or it can't be told).
+    """
+    if not prefix or registered is None:
+        return None
+    archive = Path(str(prefix)) / ".spack"
+    try:
+        nodes = json.loads((archive / "spec.json").read_text())["spec"]["nodes"]
+        namespaces = {str(node["namespace"]) for node in nodes if node.get("namespace")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    repos = [str(archive / "repos" / ns) for ns in sorted(namespaces - registered)
+             if (archive / "repos" / ns / "repo.yaml").is_file()]
+    if not repos:
+        return None
+    from jarvis_cd.util.site_state import _jarvis_root
+
+    scope = _jarvis_root() / "spack-scopes" / spack_hash
+    scope.mkdir(parents=True, exist_ok=True)
+    (scope / "repos.yaml").write_text(
+        "repos:\n" + "".join(f"- {json.dumps(repo)}\n" for repo in repos))
+    return str(scope)
+
+
+def spack_load_args(scope: Optional[str], spack_hash: str) -> List[str]:
+    """The ``spack load`` arguments JARVIS discovers and loads an install with."""
+    return [*(["-C", scope] if scope else []), "load", "--sh", f"/{spack_hash}"]
 
 
 #: ``gate(spack_item) -> {"status": ..., "issue_id"?}`` (see spack_health.gate)
@@ -842,8 +890,12 @@ def spack_copies(name: str, searched: List[str],
 
     With ``gate`` each Spack is probed first: a broken one (its failure
     record's id appended to ``blocked``) is not searched, so nothing from it
-    is offered.
+    is offered. An install that does not load (``spack load``, through
+    :func:`spack_load_scope` as the load runs it) is kept with Spack's error
+    in ``load_error`` and is not ``loadable``.
     """
+    from jarvis_cd.core import spack_health
+
     roots = site_spack_roots() if roots is None else roots
     if not roots:
         searched.append("site Spack: none found")
@@ -873,11 +925,17 @@ def spack_copies(name: str, searched: List[str],
         _, detail = _run_spack(executable, ["find", "-d", "--format",
                                             "{hash} {name} {version} {prefix}", name], root)
         known = parse_spack_find_d(detail)
+        registered = registered_namespaces(executable, root)
         for node in nodes:
             full_hash = str(node.get("hash") or "")
             if not full_hash or full_hash in seen:
                 continue
             seen.add(full_hash)
+            prefix = known.get(full_hash, {}).get("prefix")
+            # offered only if it loads the way load_env_delta will load it
+            load_args = spack_load_args(spack_load_scope(prefix, full_hash, registered),
+                                        full_hash)
+            load_rc, load_out = _run_spack(executable, load_args, root)
             mpi = None
             deps = []
             for dep in node.get("_deps") or []:
@@ -900,7 +958,7 @@ def spack_copies(name: str, searched: List[str],
                 "name": name,
                 "version": str(node.get("version") or "") or None,
                 "modules": [],
-                "prefix": known.get(full_hash, {}).get("prefix"),
+                "prefix": prefix,
                 "spack_hash": full_hash,
                 "spack_root": root,
                 "spack_executable": executable,
@@ -909,7 +967,10 @@ def spack_copies(name: str, searched: List[str],
                 "variants": {key: value for key, value in parameters.items()
                              if not isinstance(value, list) or value},
                 "implies": {"mpi": mpi, "depends_on": deps},
-                "loadable": True,
+                "loadable": load_rc == 0,
+                **({} if load_rc == 0 else {
+                    "load_error": (f"`{' '.join([executable, *load_args])}` exited {load_rc}: "
+                                   + spack_health.error_line(load_out))}),
             })
     return copies
 
@@ -1032,6 +1093,14 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
     bad: List[str] = []
     good: List[str] = []
     root = needs.root
+    if root.hash:
+        have = _copy_hash(copy)
+        if have and (have.startswith(root.hash)
+                     or (len(have) >= 7 and root.hash.startswith(have))):
+            good.append(f"it is the install /{root.hash[:7]} the package names")
+        else:
+            bad.append(f"it is {'/' + have[:7] if have else 'not a Spack install'}, "
+                       f"the package names the install /{root.hash[:7]}")
     if root.versions:
         spec = f"@{','.join(root.versions)}"
         if not copy.get("version"):
@@ -1040,7 +1109,7 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
             good.append(f"version {copy['version']} satisfies {spec}")
         else:
             bad.append(f"version {copy['version']} is outside {spec}")
-    else:
+    elif not root.hash:
         good.append(f"version {copy.get('version') or 'unknown'} (any version fits)")
     variants = copy.get("variants")
     for key, wanted in root.variants.items():
@@ -1101,7 +1170,8 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
     if root.unparsed:
         bad.append(f"part of the query can't be checked: {' '.join(root.unparsed)}")
     if not copy.get("loadable", True):
-        bad.append("its module did not load in a login shell")
+        bad.append(f"it does not load: {copy['load_error']}" if copy.get("load_error")
+                   else "its module did not load in a login shell")
     if bad:
         return False, "; ".join(bad)
     return True, "; ".join(good)
@@ -1551,13 +1621,13 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
 
 
 _LOAD_SCRIPT = r'''
-uses="$1"; mods="$2"; spack="$3"; hash="$4"
+uses="$1"; mods="$2"; spack="$3"; shift 3
 env -0
 printf '\0@@SPLIT@@\0'
 for d in $uses; do module use "$d" >&2 || exit 4; done
 if [ -n "$mods" ]; then module load $mods >&2 || exit 3; fi
-if [ -n "$hash" ]; then
-  out=$("$spack" load --sh "/$hash") || exit 5
+if [ "$#" -gt 0 ]; then
+  out=$("$spack" "$@") || exit 5
   eval "$out" || exit 5
 fi
 env -0
@@ -1589,25 +1659,32 @@ def load_env_delta(site: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], D
     uses = [uses] if isinstance(uses, str) else [str(u) for u in uses]
     spack_hash = ""
     executable = ""
+    scope = None
     root = None
     if not modules and site.get("spack_hash"):
         spack_hash = str(site["spack_hash"])
         root = site.get("spack_root") or None
         executable = str(Path(str(root)) / "bin" / "spack") if root else "spack"
+        scope = spack_load_scope(site.get("prefix"), spack_hash,
+                                 registered_namespaces(executable, root))
     if not modules and not spack_hash:
         return None, {"command": None, "exit_code": None, "output": "",
                       "error": "the site copy names no modules and no site Spack install"}
+    load_args = spack_load_args(scope, spack_hash) if spack_hash else []
     # what the load runs, as a person would type it
     shown = " && ".join(
         [*(f"module use {u}" for u in uses)]
         + ([f"module load {' '.join(modules)}"] if modules else [])
-        + ([f"{executable} load /{spack_hash}"] if spack_hash else []))
+        + ([" ".join([executable, *(a for a in load_args if a != "--sh")])]
+           if spack_hash else []))
     ran: Dict[str, Any] = {"command": f"bash -lc '{shown}'", "exit_code": None,
                            "output": "", "error": None}
+    if scope:
+        ran["spack_scope"] = scope
     try:
         completed = _stall.run(
             ["bash", "-lc", _LOAD_SCRIPT, "_", " ".join(uses), " ".join(modules),
-             executable, spack_hash], env=dict(os.environ), what="site copy load")
+             executable, *load_args], env=dict(os.environ), what="site copy load")
     except OSError as exc:
         ran["error"] = f"could not start: {exc}"
         return None, ran
