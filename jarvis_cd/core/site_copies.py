@@ -274,8 +274,7 @@ def module_version(text: str) -> Tuple[str, Optional[str]]:
 # ---------------------------------------------------------------------------
 
 
-_MODULE_LIST_SCRIPT = r'''
-name="$1"
+_MODULE_RECORD_SCRIPT = r'''
 if ! type module >/dev/null 2>&1; then printf '\n@@NOMODULE\n'; exit 0; fi
 printf '\n@@LMOD=%s\n' "${LMOD_CMD-}"
 printf '@@MODULEPATH=%s\n' "${MODULEPATH-}"
@@ -286,11 +285,14 @@ elif [ -z "${LMOD_CMD-}" ] && [ -n "${MODULES_CMD-}" ]; then
   printf '\n@@RECORD=modules\n'
   module avail --json 2>&1
 fi
+'''
+
+_MODULE_LIST_SCRIPT = _MODULE_RECORD_SCRIPT + r'''
 printf '\n@@AVAIL\n'
-module -t avail "$name" 2>&1
+module -t avail "$1" 2>&1
 if [ -n "${LMOD_CMD-}" ]; then
   printf '\n@@SPIDER\n'
-  module -t spider "$name" 2>&1
+  module -t spider "$1" 2>&1
 fi
 printf '\n@@END\n'
 '''
@@ -484,9 +486,9 @@ def _package_name(package: str) -> str:
     return parts[-1] if parts else ""
 
 
-def record_entries(records: Sequence[Mapping[str, Any]], name: str, source: str,
+def record_entries(records: Sequence[Mapping[str, Any]], name: Optional[str], source: str,
                    ) -> List[Dict[str, Any]]:
-    """The module system's records that are ``name``'s, one per module file.
+    """The module system's records that are ``name``'s (every one for None), one per file.
 
     A record is ``name``'s when the package name the module system gives it
     ends in ``name``: ``openmpi/5.0.5-cphqvsy/gcc/11.4.0/adios2`` is adios2,
@@ -496,7 +498,7 @@ def record_entries(records: Sequence[Mapping[str, Any]], name: str, source: str,
     """
     groups: Dict[str, List[Mapping[str, Any]]] = {}
     for record in records:
-        if _names_match(_package_name(record["package"]), name):
+        if name is None or _names_match(_package_name(record["package"]), name):
             groups.setdefault(str(record.get("path") or record["full"]), []).append(record)
     entries: List[Dict[str, Any]] = []
     for path, group in groups.items():
@@ -634,6 +636,23 @@ def _same_install(mpi: Mapping[str, Any], prefix: Optional[str]) -> bool:
     return os.path.normpath(str(have)) == os.path.normpath(str(prefix))
 
 
+def module_record(sections: Mapping[str, List[str]]
+                  ) -> Tuple[str, str, str, Optional[List[Dict[str, Any]]]]:
+    """``(system, MODULEPATH, record source, records)`` from the record script's sections.
+
+    ``records`` is None when the module system gave no record JARVIS reads.
+    """
+    lmod = next((key[5:] for key in sections if key.startswith("LMOD=")), "")
+    module_path = next((key[11:] for key in sections if key.startswith("MODULEPATH=")), "")
+    record_source = next((key[7:] for key in sections if key.startswith("RECORD=")), "")
+    records = None
+    if record_source in _RECORD_COMMANDS:
+        parse = (parse_lmod_spider_json if record_source == "lmod"
+                 else parse_modules_avail_json)
+        records = parse(_json_in(sections[f"RECORD={record_source}"]))
+    return ("Lmod" if lmod else "environment modules"), module_path, record_source, records
+
+
 def module_copies(name: str, searched: List[str]) -> List[Dict[str, Any]]:
     """The site modules that install ``name``."""
     rc, output = _login(_MODULE_LIST_SCRIPT, [name])
@@ -644,15 +663,8 @@ def module_copies(name: str, searched: List[str]) -> List[Dict[str, Any]]:
     if "AVAIL" not in sections:
         searched.append(f"modules: the login shell failed (exit {rc}): {output.strip()[-300:]}")
         return []
-    lmod = next((key[5:] for key in sections if key.startswith("LMOD=")), "")
-    module_path = next((key[11:] for key in sections if key.startswith("MODULEPATH=")), "")
-    system = "Lmod" if lmod else "environment modules"
-    record_source = next((key[7:] for key in sections if key.startswith("RECORD=")), "")
-    records = None
-    if record_source in _RECORD_COMMANDS:
-        parse = (parse_lmod_spider_json if record_source == "lmod"
-                 else parse_modules_avail_json)
-        records = parse(_json_in(sections[f"RECORD={record_source}"]))
+    system, module_path, record_source, records = module_record(sections)
+    lmod = system == "Lmod"
     chosen: List[Dict[str, Any]]
     if records is not None:
         searched.append(
@@ -1711,21 +1723,6 @@ def load_env_delta(site: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], D
     return _env_delta(before, after), ran
 
 
-def apply_delta(env: Dict[str, str], delta: Mapping[str, Any]) -> List[str]:
-    """Apply ``delta`` to the pipeline env (path lists are prepended)."""
-    changed = []
-    for name, change in delta.items():
-        if "set" in change:
-            env[name] = change["set"]
-        else:
-            added = list(change.get("prepend") or [])
-            current = [p for p in str(env.get(name) or os.environ.get(name, "")).split(os.pathsep)
-                       if p]
-            env[name] = os.pathsep.join(added + [p for p in current if p not in added])
-        changed.append(name)
-    return sorted(changed)
-
-
 def site_of(pkg_def: Mapping[str, Any]) -> Dict[str, Any]:
     """The site copy a ``site`` package loads (chosen, or set in its config)."""
     config = _config(pkg_def)
@@ -1825,6 +1822,7 @@ def site_run(ppl, pkg_list: Sequence[Mapping[str, Any]], context, mode: str) -> 
     The copy :func:`verify_site_choices` loaded is reused; one that does not
     load is the ``failure`` record of that load.
     """
+    from jarvis_cd.core.installer import apply_env_delta
     from jarvis_cd.core.method_install import package_id
 
     result: Dict[str, Any] = {"method": METHOD, "mode": mode, "status": "satisfied",
@@ -1845,7 +1843,7 @@ def site_run(ppl, pkg_list: Sequence[Mapping[str, Any]], context, mode: str) -> 
                 result["packages"][package] = {"status": "failed",
                                                "issue_id": failure["issue_id"]}
                 continue
-        changed = apply_delta(env, delta) if env is not None else sorted(delta)
+        changed = apply_env_delta(env, delta) if env is not None else sorted(delta)
         result["packages"][package] = {
             "status": "satisfied", "source": site.get("source"), "label": site.get("label"),
             "modules": list(site.get("modules") or []), "prefix": site.get("prefix"),

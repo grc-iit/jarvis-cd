@@ -524,8 +524,6 @@ def discover_site_spacks() -> List[Dict[str, Any]]:
                 "prepare": f"jarvis spack prepare --site_spack {shlex.quote(key)}",
             }
         )
-        if len(found) >= 16:
-            break
     return found
 
 
