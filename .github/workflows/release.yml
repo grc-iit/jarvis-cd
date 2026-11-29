@@ -196,7 +196,7 @@ jobs:
             test/unit/core/test_paraview_artifacts.py \
             test/unit/core/test_paraview_scene_v2.py \
             test/unit/core/test_paraview_service.py \
-            test/unit/core/test_scheduler_submission.py \
+            test/unit/core/test_psij_submission.py \
             test/unit/core/test_pipeline_hostfile.py \
             test/unit/util/test_pkg_argparse.py \
             test/unit/test_release_draft.py \

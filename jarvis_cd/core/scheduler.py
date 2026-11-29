@@ -202,8 +202,10 @@ def resolve_scheduler_name(spec: Optional[Dict[str, Any]]) -> str:
                     message=f"JARVIS has no {name} scheduler provider",
                     identity={"provider": name},
                     field="scheduler.name",
-                    details={"requested": requested,
-                             "supported": sorted(SUPPORTED_SCHEDULERS)},
+                    details={
+                        "requested": requested,
+                        "supported": sorted(SUPPORTED_SCHEDULERS),
+                    },
                     remedy="use a supported scheduler",
                 )
             ]
@@ -266,8 +268,16 @@ def make_scheduler(
 
 #: keys JARVIS consumes itself; they never become scheduler attributes
 _STRUCTURAL_KEYS = {
-    "name", "hostfile", "suffix", "sbatch_args", "pre_cmds", "post_cmds",
-    "stop_timeout", "stop_grace", "output", "error",
+    "name",
+    "hostfile",
+    "suffix",
+    "sbatch_args",
+    "pre_cmds",
+    "post_cmds",
+    "stop_timeout",
+    "stop_grace",
+    "output",
+    "error",
 }
 #: scheduler key -> ResourceSpecV1 field (positive integers)
 _RESOURCE_KEYS = {
@@ -286,16 +296,22 @@ _ATTRIBUTE_KEYS = {
 _REFUSED_KEYS = {
     "array": "job arrays are not supported; submit one execution per element",
     "clusters": "multi-cluster submission is not supported; submit from the "
-                "cluster's own login node",
+    "cluster's own login node",
     "cluster": "multi-cluster submission is not supported; submit from the "
-               "cluster's own login node",
+    "cluster's own login node",
     "hetjob": "heterogeneous jobs are not supported; one execution requests "
-              "one homogeneous node set",
+    "one homogeneous node set",
     "packjob": "heterogeneous jobs are not supported; one execution requests "
-               "one homogeneous node set",
+    "one homogeneous node set",
 }
-_REFUSED_FLAGS = {"array": "array", "clusters": "clusters", "hetjob": "hetjob",
-                  "packjob": "packjob", "output": None, "error": None}
+_REFUSED_FLAGS = {
+    "array": "array",
+    "clusters": "clusters",
+    "hetjob": "hetjob",
+    "packjob": "packjob",
+    "output": None,
+    "error": None,
+}
 _UNLIMITED = {"UNLIMITED", "INFINITE"}
 
 
@@ -326,7 +342,8 @@ def _duration_seconds(value: Any) -> Optional[int]:
     seconds = queues.parse_slurm_duration(text)
     if seconds is None:
         raise ValueError(
-            "scheduler.time must be minutes or [days-]hours:minutes:seconds")
+            "scheduler.time must be minutes or [days-]hours:minutes:seconds"
+        )
     return seconds
 
 
@@ -338,13 +355,15 @@ def _check_resource_shape(resources: Dict[str, Any]) -> None:
     if nodes and tasks and per_node and tasks != nodes * per_node:
         raise ValueError(
             f"scheduler.ntasks ({tasks}) must equal nodes ({nodes}) x "
-            f"ntasks_per_node ({per_node})")
+            f"ntasks_per_node ({per_node})"
+        )
     if tasks and per_node and not nodes and tasks % per_node:
         raise ValueError("scheduler.ntasks must be a multiple of ntasks_per_node")
     if tasks and nodes and not per_node and tasks % nodes:
         raise ValueError(
             "scheduler.ntasks must be a multiple of nodes (PSI/J places the same "
-            "number of tasks on every node)")
+            "number of tasks on every node)"
+        )
 
 
 def _computed_nodes(resources: Dict[str, Any]) -> int:
@@ -359,7 +378,8 @@ def _write_atomic(path: Path, text: str, mode: int = 0o600) -> Path:
     """Durably replace ``path`` with ``text``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", text=True)
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", text=True
+    )
     temporary_path = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
@@ -369,7 +389,9 @@ def _write_atomic(path: Path, text: str, mode: int = 0o600) -> Path:
         temporary_path.chmod(mode)
         os.replace(temporary_path, path)
         if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            directory = os.open(
+                path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
             try:
                 os.fsync(directory)
             finally:
@@ -551,7 +573,8 @@ class Scheduler:
             elif value is True:
                 raise ValueError(
                     f"scheduler.{key}: true cannot be passed to the scheduler "
-                    "(PSI/J renders every extra as --key=value); give it a value")
+                    "(PSI/J renders every extra as --key=value); give it a value"
+                )
             else:
                 custom[f"{self.NAME}.{key.replace('_', '-')}"] = str(value)
         for raw in self.spec.get("sbatch_args") or []:
@@ -560,23 +583,30 @@ class Scheduler:
                 reason = _REFUSED_FLAGS[flag]
                 raise ValueError(
                     f"scheduler.sbatch_args --{flag}: "
-                    + (_REFUSED_KEYS[reason] if reason else
-                       "set scheduler.output or scheduler.error instead"))
+                    + (
+                        _REFUSED_KEYS[reason]
+                        if reason
+                        else "set scheduler.output or scheduler.error instead"
+                    )
+                )
             if not separator or not value:
                 raise ValueError(
-                    f"scheduler.sbatch_args {raw}: give the flag a value (--flag=value)")
+                    f"scheduler.sbatch_args {raw}: give the flag a value (--flag=value)"
+                )
             custom[f"slurm.{flag}"] = value
         cores = queues.core_request(self.NAME, self.spec)
         if cores["source"] == "jarvis":
             custom.setdefault(
-                f"{self.NAME}.ntasks-per-core", str(cores["ntasks_per_core"]))
+                f"{self.NAME}.ntasks-per-core", str(cores["ntasks_per_core"])
+            )
         _check_resource_shape(resources)
         stdout = str(self.spec.get("output") or self.shared_dir / "stdout.log")
         stderr = str(self.spec.get("error") or self.shared_dir / "stderr.log")
         if any(character.isspace() for character in stdout + stderr):
             raise ValueError(
                 "the job's log paths cannot contain whitespace (PSI/J's launcher "
-                "does not quote them); set scheduler.output and scheduler.error")
+                "does not quote them); set scheduler.output and scheduler.error"
+            )
         return {
             "name": job_name or self.pipeline_name,
             "resources": resources,
@@ -603,21 +633,31 @@ class Scheduler:
     def entry_arguments(self) -> List[str]:
         """Arguments of ``python`` for the job's one program."""
         arguments = [
-            "-m", "jarvis_cd.submit.entry",
-            "--provider", self.NAME,
-            "--work-dir", str(self.shared_dir),
-            "--hostfile", self.hostfile,
-            "--nodes", str(self._mapping["node_count"]),
-            "--stop-timeout", str(self.stop_timeout),
-            "--stop-grace", str(self.stop_grace),
-            "--action", self.pipeline_action,
+            "-m",
+            "jarvis_cd.submit.entry",
+            "--provider",
+            self.NAME,
+            "--work-dir",
+            str(self.shared_dir),
+            "--hostfile",
+            self.hostfile,
+            "--nodes",
+            str(self._mapping["node_count"]),
+            "--stop-timeout",
+            str(self.stop_timeout),
+            "--stop-grace",
+            str(self.stop_grace),
+            "--action",
+            self.pipeline_action,
         ]
         if self.local_hosts:
             arguments += ["--nodefile", str(self.shared_dir / self.LOCAL_NODEFILE_NAME)]
         suffix = self.spec.get("suffix")
         if suffix:
             arguments += ["--suffix", str(suffix)]
-        arguments += [f"--action-arg={argument}" for argument in self.pipeline_action_args]
+        arguments += [
+            f"--action-arg={argument}" for argument in self.pipeline_action_args
+        ]
         if self.pipeline_snapshot_dir is not None:
             arguments += ["--snapshot-dir", str(self.pipeline_snapshot_dir)]
         elif self.pipeline_yaml:
@@ -643,7 +683,9 @@ class Scheduler:
         commands = [str(command) for command in self.spec.get(key) or []]
         if not commands:
             return trap or None
-        log = shlex.quote(str(self.shared_dir / f"{key.removesuffix('_cmds')}-launch.log"))
+        log = shlex.quote(
+            str(self.shared_dir / f"{key.removesuffix('_cmds')}-launch.log")
+        )
         return (
             trap
             + f"exec 8>&1 9>&2 >>{log} 2>&1\n"
@@ -680,14 +722,19 @@ class Scheduler:
 
     def write_script(self) -> Path:
         """Durably write the job description and its launcher hook files."""
-        for key, name in (("pre_cmds", self.PRE_LAUNCH_NAME),
-                          ("post_cmds", self.POST_LAUNCH_NAME)):
+        for key, name in (
+            ("pre_cmds", self.PRE_LAUNCH_NAME),
+            ("post_cmds", self.POST_LAUNCH_NAME),
+        ):
             text = self._hook_text(key)
             if text is not None:
                 _write_atomic(self.shared_dir / name, text, 0o700)
         if self.local_hosts:
-            _write_atomic(self.shared_dir / self.LOCAL_NODEFILE_NAME,
-                          "".join(f"{host}\n" for host in self.local_hosts), 0o644)
+            _write_atomic(
+                self.shared_dir / self.LOCAL_NODEFILE_NAME,
+                "".join(f"{host}\n" for host in self.local_hosts),
+                0o644,
+            )
         return _write_atomic(self.script_path, self.render())
 
     def build_job(self) -> Any:
@@ -708,11 +755,16 @@ class Scheduler:
         )
         seconds = attributes["duration_seconds"]
         # no time asks for the queue's default, not PSI/J's 10 minutes
-        setattr(job_attributes, "duration",
-                timedelta(seconds=seconds) if seconds is not None else None)
+        setattr(
+            job_attributes,
+            "duration",
+            timedelta(seconds=seconds) if seconds is not None else None,
+        )
         hooks = {}
-        for key, name, field in (("pre_cmds", self.PRE_LAUNCH_NAME, "pre_launch"),
-                                 ("post_cmds", self.POST_LAUNCH_NAME, "post_launch")):
+        for key, name, field in (
+            ("pre_cmds", self.PRE_LAUNCH_NAME, "pre_launch"),
+            ("post_cmds", self.POST_LAUNCH_NAME, "post_launch"),
+        ):
             if self._hook_text(key) is not None:
                 hooks[field] = self.shared_dir / name
         spec = JobSpec(
@@ -743,13 +795,18 @@ class Scheduler:
         try:
             executor.submit(job)
         except (SubmitException, InvalidJobException) as exc:
-            raise SchedulerSubmitRefused(str(exc)[-4096:] or type(exc).__name__) from exc
+            raise SchedulerSubmitRefused(
+                str(exc)[-4096:] or type(exc).__name__
+            ) from exc
         native_id = str(job.native_id or "").strip()
         if not native_id:
             raise RuntimeError("PSI/J accepted the job but returned no native id")
         return SchedulerSubmission(
-            job=job, executor=executor, native_id=native_id,
-            command=_submit_command(executor, job))
+            job=job,
+            executor=executor,
+            native_id=native_id,
+            command=_submit_command(executor, job),
+        )
 
     def wait(self, submission: SchedulerSubmission) -> int:
         """Block until the job ends; its return code."""
@@ -765,7 +822,8 @@ class Scheduler:
 
 
 def node_shape(
-    packages: List[Dict[str, Any]], declared_nodes: Any,
+    packages: List[Dict[str, Any]],
+    declared_nodes: Any,
 ) -> Tuple[int, Optional[int], List[Dict[str, Any]]]:
     """``(nodes, tasks per node, problems)`` one allocation needs for these packages.
 
@@ -821,11 +879,19 @@ def node_shape(
         span, problem = span_of(text, nodes)
         need = nodes_needed(config)
         if span is not None and span < need:
-            problem = (f"{_ranks(config)} ranks at ppn {config.get('ppn')} need {need} "
-                       f"nodes, and host_slice {text!r} selects {span}")
+            problem = (
+                f"{_ranks(config)} ranks at ppn {config.get('ppn')} need {need} "
+                f"nodes, and host_slice {text!r} selects {span}"
+            )
         if problem or span is None:
-            problems.append({"pkg_id": pkg_id, "host_slice": text,
-                             "nodes": nodes, "problem": problem})
+            problems.append(
+                {
+                    "pkg_id": pkg_id,
+                    "host_slice": text,
+                    "nodes": nodes,
+                    "problem": problem,
+                }
+            )
             continue
         ppn = str(config.get("ppn") or "").strip()
         demand = int(ppn) if ppn.isdigit() and int(ppn) > 0 else None
@@ -858,8 +924,10 @@ def write_stop_request(execution_root: Path) -> Path:
     from datetime import datetime, timezone
 
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    return _write_atomic(Path(execution_root) / STOP_REQUEST_NAME,
-                         json.dumps({"requested_at": stamp}) + "\n")
+    return _write_atomic(
+        Path(execution_root) / STOP_REQUEST_NAME,
+        json.dumps({"requested_at": stamp}) + "\n",
+    )
 
 
 _EXECUTORS: Dict[str, Any] = {}
@@ -885,7 +953,9 @@ class _TermTrapGenerator:
         self.inner = inner
         self.config = getattr(inner, "config", None)
 
-    def generate_submit_script(self, job: Any, context: Dict[str, object], out: Any) -> None:
+    def generate_submit_script(
+        self, job: Any, context: Dict[str, object], out: Any
+    ) -> None:
         import io
 
         buffer = io.StringIO()
@@ -898,7 +968,8 @@ class _TermTrapGenerator:
                 return
         raise RuntimeError(
             "the PSI/J batch template has no output redirect line; JARVIS "
-            "cannot trap TERM in its batch shell")
+            "cannot trap TERM in its batch shell"
+        )
 
 
 def _executor(name: str, execution_root: Optional[Path] = None) -> Any:
@@ -933,8 +1004,12 @@ def _is_batch(executor: Any) -> bool:
 
 def _submit_command(executor: Any, job: Any) -> List[str]:
     if _is_batch(executor):
-        return [str(part) for part in executor.get_submit_command(
-            job, executor.work_directory / f"{job.id}.job")]
+        return [
+            str(part)
+            for part in executor.get_submit_command(
+                job, executor.work_directory / f"{job.id}.job"
+            )
+        ]
     return ["psij", executor.name, "submit", job.id]
 
 
@@ -942,7 +1017,8 @@ def _supported(provider: str, action: str) -> str:
     name = _SCHEDULER_ALIASES.get(provider.strip().lower(), provider.strip().lower())
     if name not in SUPPORTED_SCHEDULERS:
         raise SchedulerControlUnsupported(
-            f"JARVIS has no {action} command for scheduler provider {provider!r}")
+            f"JARVIS has no {action} command for scheduler provider {provider!r}"
+        )
     return name
 
 
@@ -965,21 +1041,32 @@ def _observation(
 
 
 def _from_psij_state(
-    state: str, message: Optional[str], psij_code: Optional[int],
+    state: str,
+    message: Optional[str],
+    psij_code: Optional[int],
 ) -> SchedulerExecutionStatus:
     if state in {"NEW", "QUEUED"}:
         return _observation("submitted", provider_state=state, basis="queue")
     if state == "ACTIVE":
         return _observation("running", provider_state=state, basis="queue")
     if state == "CANCELED":
-        return _observation("canceled", provider_state=state, diagnostic=message,
-                            basis="queue")
+        return _observation(
+            "canceled", provider_state=state, diagnostic=message, basis="queue"
+        )
     if state == "FAILED":
-        return _observation("failed", return_code=psij_code or 1, provider_state=state,
-                            diagnostic=message, basis="queue")
+        return _observation(
+            "failed",
+            return_code=psij_code or 1,
+            provider_state=state,
+            diagnostic=message,
+            basis="queue",
+        )
     return _observation(
-        "missing", provider_state=state, basis="absent",
-        diagnostic="the job ended without writing its JARVIS exit code")
+        "missing",
+        provider_state=state,
+        basis="absent",
+        diagnostic="the job ended without writing its JARVIS exit code",
+    )
 
 
 def query_scheduler_execution(
@@ -1002,9 +1089,12 @@ def query_scheduler_execution(
     if execution_root is not None:
         code = read_exit_code(Path(execution_root))
         if code is not None:
-            return _observation("completed" if code == 0 else "failed",
-                                return_code=code, provider_state="EXITED",
-                                basis="exit_code_file")
+            return _observation(
+                "completed" if code == 0 else "failed",
+                return_code=code,
+                provider_state="EXITED",
+                basis="exit_code_file",
+            )
     psij_code = None
     if execution_root is not None:
         psij_code = _read_int(Path(execution_root) / "psij" / name / f"{native_id}.ec")
@@ -1012,17 +1102,22 @@ def query_scheduler_execution(
         executor = _executor(name)
         if _is_batch(executor):
             completed, diagnostic = queues.run_query(
-                list(executor.get_status_command([native_id])))
+                list(executor.get_status_command([native_id]))
+            )
             if completed is None:
                 return _observation("unknown", diagnostic=diagnostic)
             statuses = executor.parse_status_output(
-                completed.returncode, completed.stdout or "")
+                completed.returncode, completed.stdout or ""
+            )
             status = statuses.get(native_id)
             if status is None:
                 if psij_code:
-                    return _observation("failed", return_code=psij_code,
-                                        provider_state="ABSENT",
-                                        basis="psij_exit_code_file")
+                    return _observation(
+                        "failed",
+                        return_code=psij_code,
+                        provider_state="ABSENT",
+                        basis="psij_exit_code_file",
+                    )
                 return _observation("missing", provider_state=None, basis="absent")
         else:
             from psij import Job, JobState
@@ -1034,12 +1129,16 @@ def query_scheduler_execution(
                 if type(exc).__name__ == "NoSuchProcess":
                     return _observation("missing", basis="absent")
                 raise
-            status = job.wait(timeout=timedelta(seconds=10),
-                              target_states=[JobState.QUEUED]) or job.status
+            status = (
+                job.wait(timeout=timedelta(seconds=10), target_states=[JobState.QUEUED])
+                or job.status
+            )
     except Exception as exc:
         return _observation(
-            "unknown", diagnostic=f"PSI/J {name} status failed: "
-            f"{str(exc)[:1024] or type(exc).__name__}")
+            "unknown",
+            diagnostic=f"PSI/J {name} status failed: "
+            f"{str(exc)[:1024] or type(exc).__name__}",
+        )
     return _from_psij_state(status.state.name, status.message, psij_code)
 
 
@@ -1082,31 +1181,48 @@ def control_scheduler_execution(
     execution_root: Optional[Path] = None,
 ) -> SchedulerControlResult:
     """Cancel through PSI/J, or ask the job to stop through its stop-request file."""
-    argv = scheduler_control_argv(provider, action, native_id, cluster=cluster,
-                                  execution_root=execution_root)
+    argv = scheduler_control_argv(
+        provider, action, native_id, cluster=cluster, execution_root=execution_root
+    )
     name = _supported(provider, action)
     if action == "stop":
-        observed = query_scheduler_execution(name, native_id,
-                                             execution_root=execution_root)
+        observed = query_scheduler_execution(
+            name, native_id, execution_root=execution_root
+        )
         if observed.terminal or observed.state == "missing":
             return SchedulerControlResult(
-                action=action, argv=tuple(argv), return_code=None,
+                action=action,
+                argv=tuple(argv),
+                return_code=None,
                 diagnostic=observed.diagnostic or f"job is {observed.state}",
-                accepted=False, job_ended=True)
+                accepted=False,
+                job_ended=True,
+            )
         if execution_root is None:
             return SchedulerControlResult(
-                action=action, argv=tuple(argv), return_code=None,
+                action=action,
+                argv=tuple(argv),
+                return_code=None,
                 diagnostic="no execution directory to write the stop request to",
-                accepted=False)
+                accepted=False,
+            )
         try:
             write_stop_request(Path(execution_root))
         except OSError as exc:
             return SchedulerControlResult(
-                action=action, argv=tuple(argv), return_code=None,
+                action=action,
+                argv=tuple(argv),
+                return_code=None,
                 diagnostic=f"could not write the stop request: {str(exc)[:1024]}",
-                accepted=False)
-        return SchedulerControlResult(action=action, argv=tuple(argv), return_code=0,
-                                      diagnostic=None, accepted=True)
+                accepted=False,
+            )
+        return SchedulerControlResult(
+            action=action,
+            argv=tuple(argv),
+            return_code=0,
+            diagnostic=None,
+            accepted=True,
+        )
     from psij import Job
 
     executor = _executor(name)
@@ -1115,21 +1231,29 @@ def control_scheduler_execution(
         executor.attach(job, native_id)
         executor.cancel(job)
     except Exception as exc:
-        observed = query_scheduler_execution(name, native_id,
-                                             execution_root=execution_root)
+        observed = query_scheduler_execution(
+            name, native_id, execution_root=execution_root
+        )
         ended = observed.terminal or observed.state == "missing"
         return SchedulerControlResult(
-            action=action, argv=tuple(argv), return_code=None,
+            action=action,
+            argv=tuple(argv),
+            return_code=None,
             diagnostic=(str(exc) or type(exc).__name__)[:2048],
-            accepted=False, job_ended=ended)
+            accepted=False,
+            job_ended=ended,
+        )
     if not _is_batch(executor):
         # the local executor kills the process tree from its reaper thread
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and query_scheduler_execution(
-                name, native_id).state == "running":
+        while (
+            time.monotonic() < deadline
+            and query_scheduler_execution(name, native_id).state == "running"
+        ):
             time.sleep(0.5)
-    return SchedulerControlResult(action=action, argv=tuple(argv), return_code=0,
-                                  diagnostic=None, accepted=True)
+    return SchedulerControlResult(
+        action=action, argv=tuple(argv), return_code=0, diagnostic=None, accepted=True
+    )
 
 
 def resolve_scheduler_artifact_path(
@@ -1145,8 +1269,10 @@ def resolve_scheduler_artifact_path(
     nothing to substitute.
     """
     del native_id, array_requested
-    if _SCHEDULER_ALIASES.get(provider.strip().lower(),
-                              provider.strip().lower()) not in SUPPORTED_SCHEDULERS:
+    if (
+        _SCHEDULER_ALIASES.get(provider.strip().lower(), provider.strip().lower())
+        not in SUPPORTED_SCHEDULERS
+    ):
         return SchedulerArtifactPathResolution(
             path=None,
             diagnostic_code="scheduler_artifact_provider_unsupported",
