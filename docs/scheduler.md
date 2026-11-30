@@ -862,6 +862,16 @@ When a site's `login_limited` build answer covers a `long` build, the
 package's placement carries a `note` (also logged) naming its override
 issue, so the person can send that one build to a job.
 
+A site's `login_limited` check answer given while some pending check was
+never timed here and none was timed long is recorded with
+`covers_long_checks: false` (the question says so). It covers checks timed
+short or never timed; a check later timed long resolves to `compute_job`
+without a new question, its source ends in "its login_limited covers checks
+timed short or never timed", and a `note` names the package override to
+answer `login_limited` to check that package here anyway. When the question
+lists several checks, a check timed long outranks one never timed for the
+recommendation. Answers recorded without the field cover every check.
+
 **Answers recorded before the per-phase key.** jarvis-cd 58cd5b1a and
 earlier recorded one site answer per cost class
 (`install_placement.<phase>.short` / `.long`). They still count:
@@ -892,7 +902,8 @@ earlier recorded one site answer per cost class
   built here, and `unmeasured` lists those nodes;
 - for a build with no node list, a prior `build_seconds` of the package;
 - otherwise unknown. JARVIS keeps no per-package or per-node guesses: an
-  unknown cost counts as `long`.
+  unknown cost counts as `long` (a check never timed here is still
+  recommended `login_limited`, see below).
 
 The class is `short` up to `JARVIS_PLACEMENT_SHORT_CHECK_SECONDS` (300) or
 `JARVIS_PLACEMENT_SHORT_BUILD_SECONDS` (1800), else `long`.
@@ -915,7 +926,12 @@ applies:
 3. otherwise cost and load:
    - when the login host is busy now (see `defer` below): `compute_job`;
    - a short check: `login_limited` (it saves a queue wait);
-   - a long check: `compute_job`;
+   - a check never timed at this site (unknown cost): `login_limited`. A
+     check is one Spack concretization; it runs here niced and within the
+     limits, and its time is recorded in `install-costs.json`, so later
+     checks are placed by a measurement rather than a guess. Every site's
+     first check of a package is such a check;
+   - a check timed long: `compute_job`;
    - a short build: `compute_job` until the site has answered
      `login_limited` for builds. Login builds stay an option the person
      picks, because many sites' admins object to compiling on login nodes;

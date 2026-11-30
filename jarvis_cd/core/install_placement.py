@@ -53,7 +53,11 @@ PLACEMENT_SCHEMA = "jarvis.install-placement.v1"
 GRAPH_SECTION = "install_placement"
 GRAPH_SCHEMA = "jarvis.resource-graph.install-placement.v1"
 GRAPH_ENTRY_KEYS = ("constraint", "basis", "answered_by", "answered_at", "issue_id",
-                    "recorded_in")
+                    "recorded_in", "covers_long_checks")
+#: a site's login_limited check answer given while no check here was timed
+#: long records ``covers_long_checks: false``; a check timed long then goes to
+#: a compute job (this source suffix) unless its package override says otherwise
+UNCOVERED_LONG_CHECK = "its login_limited covers checks timed short or never timed"
 
 #: JSON merged over the measured login-host sample (proofs and tests only)
 SAMPLE_ENV = "JARVIS_LOGIN_HOST_SAMPLE"
@@ -686,6 +690,18 @@ def _provenance(entry: Mapping[str, Any]) -> Dict[str, Any]:
     return {key: entry.get(key) for key in GRAPH_ENTRY_KEYS if entry.get(key) is not None}
 
 
+def measured_long(est: Mapping[str, Any]) -> bool:
+    """Whether ``est`` was timed at this site and is over the short threshold."""
+    return est.get("seconds") is not None and est.get("class") == LONG
+
+
+def uncovered_long_check(phase: str, entry: Mapping[str, Any],
+                         est: Mapping[str, Any]) -> bool:
+    """A login_limited check answer that does not cover this check timed long."""
+    return (phase == "check" and entry.get("constraint") == LOGIN_LIMITED
+            and entry.get("covers_long_checks") is False and measured_long(est))
+
+
 def _describe(record: Mapping[str, Any]) -> str:
     who = ", ".join(str(part) for part in (
         f"answered by {record['answered_by']}" if record.get("answered_by") else None,
@@ -714,13 +730,21 @@ def recommend(phase: str, cost_class: str, limits: Mapping[str, Any],
     other phase still informs it where the order of cost does: a check
     recorded ``compute_job`` means the heavier build goes to a job too, and
     a build recorded ``login_limited`` means the lighter check may run here.
-    Otherwise cost and load decide. This is only a recommendation: the
-    question still offers every choice.
+    Otherwise cost and load decide; a check never timed here runs here when
+    the host is not busy, so its time is measured. This is only a
+    recommendation: the question still offers every choice.
     """
     graph_answers = graph_answers or {}
     busy = ("the login host is busy now: " + "; ".join(limits.get("defer_reasons") or [])
             if limits.get("defer") else None)
     record = _recorded(phase, cost_class, site_entries, graph_answers)
+    if record is not None and uncovered_long_check(phase, record, est):
+        return COMPUTE_JOB, (
+            f"this site recorded {_describe(record)}, answered while no check here was "
+            f"timed long; this check was timed at {est.get('human')} (over "
+            f"{est.get('short_up_to_seconds'):g} s), so a short compute job keeps the "
+            "login host light"), {**record, "source": f"{record['source']} "
+                                  f"({UNCOVERED_LONG_CHECK})"}
     if record is not None:
         reason = f"this site recorded {_describe(record)}"
         if busy and record["constraint"] == LOGIN_LIMITED:
@@ -748,6 +772,14 @@ def recommend(phase: str, cost_class: str, limits: Mapping[str, Any],
                 "free cores here"
                 + (f" ({limits['free_cores_text']})" if limits.get("free_cores_text") else "")
                 + ": checking now saves a queue wait"), heuristic
+        if est.get("seconds") is None:
+            return LOGIN_LIMITED, (
+                "a check is one Spack concretization, never timed at this site; it runs "
+                f"here now, niced ({limits.get('nice')}) with {limits.get('jobs')} job(s) "
+                "within the limits here"
+                + (f" ({limits['free_cores_text']})" if limits.get("free_cores_text") else "")
+                + f", and its time is recorded in {COSTS_NAME} so later checks are "
+                "placed by it"), heuristic
         return COMPUTE_JOB, (
             f"estimated {est.get('human')} concretization: a short compute job keeps "
             "the login host light"), heuristic
@@ -1090,7 +1122,12 @@ class PlacementResolver:
         from jarvis_cd.core.spack_install import make_issue
 
         limits = self.limits
-        worst = max(packages, key=lambda item: item["estimate"].get("seconds") or 1e12)
+        if phase == "check":
+            # a check timed long outranks one never timed: the known cost decides
+            worst = max(packages, key=lambda item: (measured_long(item["estimate"]),
+                                                    item["estimate"].get("seconds") or 1e12))
+        else:
+            worst = max(packages, key=lambda item: item["estimate"].get("seconds") or 1e12)
         cost_class = worst["estimate"]["class"]
         graph = self.graph_answers()
         choice, reason, basis = recommend(phase, cost_class, limits, self.site_entries(),
@@ -1108,6 +1145,12 @@ class PlacementResolver:
                         f"covers every package, these and later ones: {names}; a package "
                         f"override places one package otherwise. Recommended: {choice} "
                         f"({reason}).")
+            if (phase == "check"
+                    and any(p["estimate"].get("seconds") is None for p in packages)
+                    and not measured_long(worst["estimate"])):
+                question += (" A login_limited answer covers checks timed short or never "
+                             "timed here; a check later timed long goes to a compute job "
+                             "unless its package override says login_limited.")
         issue = make_issue(
             kind=PLACEMENT_KIND, package=str(getattr(self.ppl, "name", "") or ""),
             subject=subject, scope="site",
@@ -1231,11 +1274,22 @@ class PlacementResolver:
                 f"{json.dumps(synced)}\n")
         resolved: Dict[str, Dict[str, Any]] = {}
         pending: Dict[bool, List[Dict[str, Any]]] = {}
+        estimates = {
+            str(pkg_def.get("pkg_id")): estimate(
+                phase, spec_name(pkg_def), self.costs,
+                None if missing is None else missing.get(str(pkg_def.get("pkg_id"))))
+            for pkg_def in pkg_defs}
+        # a login_limited check answer given while a check here was never timed
+        # and none was timed long does not cover checks later timed long
+        site_extra: Dict[str, Any] = {"phase": phase}
+        if (phase == "check"
+                and any(e.get("seconds") is None for e in estimates.values())
+                and not any(measured_long(e) for e in estimates.values())):
+            site_extra["covers_long_checks"] = False
         for pkg_def in pkg_defs:
             pkg_id = str(pkg_def.get("pkg_id"))
             name = spec_name(pkg_def)
-            est = estimate(phase, name, self.costs,
-                           None if missing is None else missing.get(pkg_id))
+            est = estimates[pkg_id]
             override = self.override_issue(phase, name)
             item = {"pkg_id": pkg_id, "spec_name": name, "estimate": est,
                     "override_issue_id": override["issue_id"]}
@@ -1253,17 +1307,19 @@ class PlacementResolver:
                     choice, source = answer["constraint"], "package_answer"
             subject = site_subject(phase)
             if choice is None:
-                choice, source = self._site_choice(phase, est["class"], site)
+                choice, source = self._site_choice(phase, est["class"], site, est)
             if choice is None:
                 probe = self.site_issue(phase, [item])
                 answer = self._answer(probe)
                 if answer is not None:
-                    self._record(probe, answer, {"phase": phase})
-                    site = self.site_entries_after_record(site, subject, answer)
+                    extra = (site_extra if answer["constraint"] == LOGIN_LIMITED
+                             else {"phase": phase})
+                    self._record(probe, answer, extra)
+                    site = self.site_entries_after_record(site, subject, answer, extra)
                     choice, source = answer["constraint"], "site_answer"
                 else:
                     site = self._legacy_answers(phase, site)
-                    choice, source = self._site_choice(phase, est["class"], site)
+                    choice, source = self._site_choice(phase, est["class"], site, est)
             if choice is None:
                 default = os.environ.get(DEFAULT_ENV[phase], "").strip().lower()
                 if default in (LOGIN_LIMITED, COMPUTE_JOB):
@@ -1286,6 +1342,15 @@ class PlacementResolver:
                     f"the site's login_limited build answer covers {name} "
                     f"({est['human']}, long); answer its package override "
                     f"{override['issue_id']} with compute_job to build it in a job")
+                log = getattr(self.context, "log", None)
+                if callable(log):
+                    log(f"install placement: {item['note']}\n")
+            if UNCOVERED_LONG_CHECK in str(source):
+                item["note"] = (
+                    f"the site's login_limited check answer was given while no check "
+                    f"here was timed long; {name}'s check was timed at {est['human']} "
+                    f"(long), so it runs in a compute job; answer its package override "
+                    f"{override['issue_id']} with login_limited to check it here")
                 log = getattr(self.context, "log", None)
                 if callable(log):
                     log(f"install placement: {item['note']}\n")
@@ -1313,13 +1378,16 @@ class PlacementResolver:
         }
 
     def _site_choice(self, phase: str, cost_class: str,
-                     site: Mapping[str, Mapping[str, Any]]
+                     site: Mapping[str, Mapping[str, Any]],
+                     est: Optional[Mapping[str, Any]] = None
                      ) -> Tuple[Optional[str], Optional[str]]:
         """The site's recorded choice for ``phase``, and where it came from.
 
         The per-phase subject covers every package. Entries 58cd5b1a recorded
         per cost class still count: when they agree they cover every package
-        too; when they differ, each still covers its own class.
+        too; when they differ, each still covers its own class. A login_limited
+        check answer recorded with ``covers_long_checks: false`` gives
+        ``compute_job`` for a check timed long (``est``).
         """
         subject = site_subject(phase)
         found: Optional[Tuple[str, Mapping[str, Any]]] = None
@@ -1347,6 +1415,8 @@ class PlacementResolver:
                 {"issue_id": entry.get("issue_id"), "kind": PLACEMENT_KIND,
                  "subject": key, "scope": "site"}, entry,
                 source="decisions_file", path=self.decisions.path)
+        if est is not None and uncovered_long_check(phase, entry, est):
+            return COMPUTE_JOB, f"{source} ({UNCOVERED_LONG_CHECK})"
         return str(entry["constraint"]), source
 
     def _legacy_answers(self, phase: str, site: Dict[str, Dict[str, Any]]
@@ -1388,9 +1458,13 @@ class PlacementResolver:
 
     @staticmethod
     def site_entries_after_record(site: Dict[str, Dict[str, Any]], subject: str,
-                                  answer: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+                                  answer: Mapping[str, Any],
+                                  extra: Optional[Mapping[str, Any]] = None
+                                  ) -> Dict[str, Dict[str, Any]]:
         updated = dict(site)
         updated[subject] = {"constraint": answer["constraint"], "subject": subject}
+        if extra is not None and "covers_long_checks" in extra:
+            updated[subject]["covers_long_checks"] = extra["covers_long_checks"]
         return updated
 
     def evidence(self) -> Dict[str, Any]:
