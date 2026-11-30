@@ -8,6 +8,7 @@ Fixture provenance (each constant says it again):
   vendor's format and, where stated, a site's published limits.
 """
 
+import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -232,6 +233,107 @@ def test_pbs_queue_inherits_server_limits_and_torque_nodespec():
     assert "state" in entry["limits_unknown"]
 
 
+# reconstructed: PBS Pro ``pbsnodes -a`` text in the Reference Guide's layout:
+# an idle GPU node tied to a queue, a busy one, and one down and offline
+PBSNODES_RECONSTRUCTED = """n001
+     Mom = n001
+     ntype = PBS
+     state = free
+     pcpus = 32
+     jobs = 
+     resources_available.host = n001
+     resources_available.mem = 527941716kb
+     resources_available.ncpus = 32
+     resources_available.ngpus = 4
+     resources_assigned.ncpus = 0
+     queue = debug
+
+n002
+     Mom = n002
+     state = job-busy
+     jobs = 1234.pbs/0, 1234.pbs/1
+     resources_available.host = n002
+     resources_available.mem = 527941716kb
+     resources_available.ncpus = 32
+     resources_available.ngpus = 4
+     resources_assigned.ncpus = 32
+
+n003
+     Mom = n003
+     state = down,offline
+     resources_available.host = n003
+     resources_available.mem = 527941716kb
+     resources_available.ncpus = 32
+     resources_available.ngpus = 4
+"""
+
+# reconstructed: OpenPBS ``pbsnodes -a -F json`` (nested resources): two vnodes
+# of one host, one busy, and a host that lists no ngpus
+PBSNODES_JSON = json.dumps({"pbs_version": "2022.1.1", "nodes": {
+    "big[0]": {"state": "free", "resources_available": {
+        "host": "big", "ncpus": 16, "ngpus": 2, "mem": "257gb"}},
+    "big[1]": {"state": "job-busy", "jobs": ["7.pbs/0"], "resources_available": {
+        "host": "big", "ncpus": 16, "ngpus": 2, "mem": "257gb"}},
+    "small": {"state": "free", "resources_available": {"host": "small", "ncpus": 8, "mem": "64gb"}},
+}})
+
+# reconstructed: Torque ``pbsnodes -a`` in the Adaptive Computing docs' layout
+PBSNODES_TORQUE = """node01
+     state = free
+     power_state = Running
+     np = 16
+     ntype = cluster
+     status = rectime=1700000000,state=free,ncpus=16,physmem=131916236kb,availmem=1kb
+     gpus = 2
+"""
+
+
+def _queries(outputs):
+    """A run_query stand-in answering exact commands; any other command fails."""
+    def query(argv):
+        result = outputs.get(" ".join(argv))
+        if result is None:
+            return None, f"{argv[0]} query failed: not found"
+        return SimpleNamespace(returncode=0, stdout=result, stderr=""), None
+    return query
+
+
+def test_pbsnodes_fill_node_keys_and_a_routing_queue_gets_the_server_nodes():
+    outputs = {"qstat -Qf": PBS_POLARIS_RECONSTRUCTED, "qstat -Bf": PBS_SERVER,
+               "pbsnodes -a": PBSNODES_RECONSTRUCTED}
+    with patch("jarvis_cd.core.queues.run_query", side_effect=_queries(outputs)):
+        entries, error = queue_limits.pbs_partitions()
+    assert error is None
+    debug, prod = entries
+    assert debug["nodes_scope"] == "partition"  # n001 names queue debug
+    assert (debug["idle_nodes"], debug["total_nodes"]) == (1, 1)
+    assert prod["nodes_scope"] == "scheduler"  # a routing queue ties to no node
+    assert (prod["idle_nodes"], prod["allocated_nodes"], prod["other_nodes"],
+            prod["total_nodes"]) == (1, 1, 1, 3)
+    assert (prod["cpus_per_node"], prod["gpus_per_node"], prod["memory_mb_per_node"]) == (32, 4, 515568)
+    assert prod["heterogeneous"] is False
+    assert prod["nodes_source"]["command"] == "pbsnodes -a"  # -F json failed
+    assert prod["nodes_source"]["fields"]["gpus_per_node"] == "resources_available.ngpus"
+    assert "error" not in prod["nodes_source"]
+    assert set(prod["nodes_unknown"]) == {"sockets_per_node", "cores_per_socket",
+                                          "threads_per_core", "physical_cores_per_node"}
+
+
+def test_pbsnodes_json_merges_vnodes_and_torque_reads_np_gpus_physmem():
+    nodes = {node["name"]: node for node in queue_limits.parse_pbsnodes(PBSNODES_JSON)}
+    assert set(nodes) == {"big[0]", "small"}  # big[1] is the same host
+    big, small = nodes["big[0]"], nodes["small"]
+    assert big["state"] == "allocated"
+    assert (big["cpus_per_node"], big["gpus_per_node"], big["memory_mb_per_node"]) == (32, 4, 526336)
+    assert small["gpus_per_node"] == 0  # its resources name no ngpus
+    assert small["fields"]["gpus_per_node"] == "resources_available.ngpus absent"
+
+    torque = queue_limits.parse_pbsnodes(PBSNODES_TORQUE)[0]
+    assert torque["state"] == "idle"
+    assert (torque["cpus_per_node"], torque["gpus_per_node"], torque["memory_mb_per_node"]) == (16, 2, 128824)
+    assert torque["fields"]["memory_mb_per_node"] == "status physmem"
+
+
 # ----------------------------------------------------------------------- LSF
 
 # captured: Gabor Samu, "LSF output" (gaborsamu.com/blog/lsf_output/), LSF Suite for HPC
@@ -362,6 +464,48 @@ def test_lsf_reconstruction_reads_host_limit_default_time_and_groups():
     assert big["default"] is None  # bparams not read
 
 
+# reconstructed: ``bhosts -w``, ``lshosts -w`` and ``lshosts -gpu -w`` in the
+# IBM Spectrum LSF 10.1 docs' layouts (lshosts lists only GPU hosts' GPUs)
+LSF_BHOSTS = """HOST_NAME          STATUS       JL/U    MAX  NJOBS    RUN  SSUSP  USUSP    RSV
+hostA              ok              -     16      0      0      0      0      0
+hostB              closed_Full     -     16     16     16      0      0      0
+hostC              unavail         -     16      0      0      0      0      0
+"""
+LSF_LSHOSTS = """HOST_NAME                       type       model  cpuf ncpus maxmem maxswp server RESOURCES
+hostA                         X86_64 Intel_EM64T  60.0    16  62.7G   3.9G    Yes (mg)
+hostB                         X86_64 Intel_EM64T  60.0    16  62.7G   3.9G    Yes (mg)
+hostC                         X86_64 Intel_EM64T  60.0     -      -      -    Yes (mg)
+"""
+LSF_LSHOSTS_GPU = """HOST_NAME              gpu_id       gpu_model   gpu_driver   gpu_factor      numa_id
+hostA                       0 TeslaV100_SXM2_32GB   418.67          7.0            0
+                            1 TeslaV100_SXM2_32GB   418.67          7.0            0
+"""
+
+
+def test_lsf_hosts_fill_node_keys_and_a_host_list_queue_gets_its_own():
+    queues = LSF_SAMU + LSF_RECONSTRUCTED.replace("HOSTS:  all", "HOSTS:  hostA hostB+1")
+    outputs = {"bqueues -l": queues, "bparams": LSF_BPARAMS, "bhosts -w": LSF_BHOSTS,
+               "lshosts -w": LSF_LSHOSTS, "lshosts -gpu -w": LSF_LSHOSTS_GPU}
+    with patch("jarvis_cd.core.queues.run_query", side_effect=_queries(outputs)):
+        entries, error = queue_limits.lsf_partitions()
+    assert error is None
+    by_name = {entry["partition"]: entry for entry in entries}
+    big, normal = by_name["big"], by_name["normal"]
+    assert big["nodes_scope"] == "partition"
+    assert (big["idle_nodes"], big["allocated_nodes"], big["total_nodes"]) == (1, 1, 2)
+    assert normal["nodes_scope"] == "scheduler"  # HOSTS: all
+    assert (normal["other_nodes"], normal["total_nodes"]) == (1, 3)  # unavail
+    assert (big["cpus_per_node"], big["memory_mb_per_node"]) == (16, 64204)
+    assert big["gpus_per_node"] == 0 and big["heterogeneous"] is True  # hostB has none
+    assert big["nodes_source"]["fields"]["idle_nodes"] == "STATUS"
+
+    outputs.pop("lshosts -gpu -w")
+    with patch("jarvis_cd.core.queues.run_query", side_effect=_queries(outputs)):
+        entries, _error = queue_limits.lsf_partitions()
+    assert entries[0]["gpus_per_node"] is None and "gpus_per_node" in entries[0]["nodes_unknown"]
+    assert entries[0]["nodes_source"]["error"]["command"] == "lshosts -gpu -w"
+
+
 # ---------------------------------------------------------------------- Flux
 
 # captured: LLNL Corona (llnl/HPC-Tutorials flux/section3.md)
@@ -423,13 +567,47 @@ def test_flux_reader_falls_back_to_the_default_table():
 
     with patch("jarvis_cd.core.queues.run_query", side_effect=query):
         entries, error = queue_limits.flux_partitions()
-    assert error is None and len(calls) == 3
+    assert error is None and len([argv for argv in calls if argv[1] == "queue"]) == 3
     assert entries[1]["limits_source"]["fields"]["max_nodes"] == "limits.range.effective.nnodes"
+    # both resource list formats failed: node state unknown, never 0
+    assert entries[1]["idle_nodes"] is None and "idle_nodes" in entries[1]["nodes_unknown"]
+    assert entries[1]["nodes_source"]["error"]["command"].startswith("flux resource list")
 
     own = queue_limits.flux_entries(FLUX_OWN_FORMAT, "flux queue list -o ...")
     assert own[0]["partition"] == "debug-scaling" and own[0]["default"] is True
     assert (own[0]["limits"]["min_nodes"], own[0]["limits"]["max_nodes"]) == (1, 10)
     assert own[1]["limits"]["state"] == "DRAIN"
+
+
+# reconstructed: ``flux resource list -n -o "{state} {ranks} {queue}"`` (rank 3
+# half used is in both rows) and its RFC 20 ``flux resource R``
+FLUX_RESOURCES = "free 0-1 pdebug\nallocated 2-3 pbatch\nfree 3 pbatch\ndown 4 pbatch\n"
+FLUX_R = json.dumps({"version": 1, "execution": {
+    "R_lite": [{"rank": "0-4", "children": {"core": "0-47", "gpu": "0-3"}}],
+    "starttime": 0, "expiration": 0, "nodelist": ["node[0-4]"]}})
+
+
+def test_flux_resource_list_fills_counts_per_queue_and_r_the_shape():
+    def query(argv):
+        if argv[1] == "queue":  # the default table, as the Corona capture shows
+            stdout = FLUX_CORONA if argv[-1] == "list" else None
+        else:
+            stdout = {"list": FLUX_RESOURCES, "R": FLUX_R}[argv[2]]
+        if stdout is None:
+            return SimpleNamespace(returncode=1, stdout="", stderr=""), "flux query exited 1"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr=""), None
+
+    with patch("jarvis_cd.core.queues.run_query", side_effect=query):
+        entries, error = queue_limits.flux_partitions()
+    assert error is None
+    by_name = {entry["partition"]: entry for entry in entries}
+    pbatch, pdebug, pnvmeof = by_name["pbatch"], by_name["pdebug"], by_name["pnvmeof"]
+    assert (pbatch["allocated_nodes"], pbatch["other_nodes"], pbatch["total_nodes"]) == (2, 1, 3)
+    assert (pdebug["idle_nodes"], pdebug["nodes_scope"]) == (2, "partition")
+    assert pnvmeof["nodes_scope"] == "scheduler" and pnvmeof["total_nodes"] == 5
+    assert (pbatch["cpus_per_node"], pbatch["gpus_per_node"]) == (48, 4)
+    assert "memory_mb_per_node" in pbatch["nodes_unknown"]  # flux tracks no memory
+    assert "error" not in pbatch["nodes_source"]
 
 
 # ---------------------------------------------------------------- sched info
@@ -450,12 +628,22 @@ def _sched_info(provider, outputs):
 
 
 def test_sched_info_reports_pbs_queues_and_submits_through_psij():
-    document = _sched_info("pbs", {"qstat -Qf": PBS_POLARIS_RECONSTRUCTED, "qstat -Bf": PBS_SERVER})
+    document = _sched_info("pbs", {"qstat -Qf": PBS_POLARIS_RECONSTRUCTED, "qstat -Bf": PBS_SERVER,
+                                   "pbsnodes -a": PBSNODES_RECONSTRUCTED})
     assert [entry["partition"] for entry in document["partitions"]] == ["debug", "prod"]
     assert "pbs" in document["providers_queues_readable"]
     assert "pbs" in document["providers_supported"]
     kinds = [issue["kind"] for issue in document["issues"]]
     assert "scheduler_unsupported" not in kinds and "scheduler_query_failed" not in kinds
+
+
+def test_sched_info_failed_pbsnodes_leaves_node_state_unknown_and_says_so():
+    document = _sched_info("pbs", {"qstat -Qf": PBS_POLARIS_RECONSTRUCTED, "qstat -Bf": PBS_SERVER})
+    prod = document["partitions"][1]
+    assert prod["idle_nodes"] is None and prod["nodes_scope"] is None
+    assert set(prod["nodes_unknown"]) == set(queue_limits.NODE_KEYS)
+    failed = [issue for issue in document["issues"] if issue["kind"] == "scheduler_query_failed"]
+    assert len(failed) == 1 and "pbsnodes -a" in failed[0]["message"]
 
 
 @pytest.mark.parametrize("provider", ["pbs", "lsf", "flux"])

@@ -4,8 +4,16 @@ Submission, status and cancel go through PSI/J
 (:mod:`jarvis_cd.core.scheduler`). This module is the one place where
 scheduler-specific commands remain, all light and read-only except the move:
 
-* partitions: node counts and shape from ``sinfo``, and per-queue limits
-  with the same ``limits`` keys (:data:`LIMIT_KEYS`) for every scheduler
+* partitions: node state and shape with the same keys (:data:`NODE_KEYS`)
+  for every scheduler, from its node command (Slurm ``sinfo``, PBS
+  ``pbsnodes -a``, LSF ``bhosts -w`` and ``lshosts -w``/``-gpu``, Flux
+  ``flux resource list`` and ``R``). A key the command did not give is
+  ``None`` and listed in ``nodes_unknown``, never ``0``; ``nodes_scope``
+  says whether the counts are the queue's own nodes (``partition``) or every
+  node the scheduler lists because the queue maps to no node set
+  (``scheduler``); ``nodes_source`` names the command, the native field per
+  key, and the raw ``error`` of a failed read. Per-queue limits carry
+  the same ``limits`` keys (:data:`LIMIT_KEYS`) for every scheduler
   (Slurm ``scontrol show partition -o``, PBS ``qstat -Qf``/``-Bf``, LSF
   ``bqueues -l``/``bparams``, Flux ``flux queue list``). A key the scheduler
   reports holds its value (``None`` for Slurm ``NONE``, ``"UNLIMITED"`` for
@@ -23,6 +31,7 @@ No query uses ``sacct``: many sites run without accounting.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -180,6 +189,7 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
             "threads_per_core": None,
             "physical_cores_per_node": None,
             "memory_mb_per_node": None,
+            "gpus_per_node": None,
             "gres": None,
             "heterogeneous": False,
         })
@@ -195,6 +205,7 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
             line = {
                 "cpus_per_node": count(fields[4]),
                 "memory_mb_per_node": count(fields[5]),
+                "gpus_per_node": gres_gpus(fields[6]),
             }
             if len(fields) >= 10:
                 line["sockets_per_node"] = count(fields[7])
@@ -212,7 +223,37 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
                 entry["gres"] = None if fields[6] in {"", "(null)"} else fields[6]
     for entry in merged.values():
         entry.pop("_seen", None)
+        entry["nodes_scope"] = "partition"
+        entry["nodes_unknown"] = [key for key in NODE_KEYS if entry[key] is None]
+        entry["nodes_source"] = {
+            "provider": "slurm", "command": SINFO_COMMAND,
+            "fields": {key: native for key, native in SINFO_FIELDS.items()
+                       if entry[key] is not None},
+        }
     return list(merged.values())
+
+
+SINFO_COMMAND = "sinfo --noheader --format=%P|%a|%F|%l|%c|%m|%G|%X|%Y|%Z"
+SINFO_FIELDS = {
+    "allocated_nodes": "%F", "idle_nodes": "%F", "other_nodes": "%F", "total_nodes": "%F",
+    "cpus_per_node": "%c", "memory_mb_per_node": "%m", "gpus_per_node": "%G",
+    "sockets_per_node": "%X", "cores_per_socket": "%Y", "threads_per_core": "%Z",
+    "physical_cores_per_node": "%X*%Y",
+}
+
+
+def gres_gpus(gres: str) -> Optional[int]:
+    """GPUs in a Slurm GRES string (``gpu:a100:4(S:0-1),nvme:1`` -> 4); ``(null)`` -> 0."""
+    if gres in ("", "(null)"):
+        return 0
+    total = 0
+    for item in re.sub(r"\([^)]*\)", "", gres).split(","):
+        parts = item.strip().split(":")
+        if parts[0] == "gpu":
+            if len(parts) < 2 or not parts[-1].isdigit():
+                return None
+            total += int(parts[-1])
+    return total
 
 
 _JOB_HOLD_REASONS = ("dependency", "begintime", "jobheld", "held", "jobarraytasklimit")
@@ -453,8 +494,17 @@ ENTRY_KEYS: Tuple[str, ...] = (
     "partition", "default", "available", "allocated_nodes", "idle_nodes",
     "other_nodes", "total_nodes", "max_time", "max_time_s", "cpus_per_node",
     "sockets_per_node", "cores_per_socket", "threads_per_core",
-    "physical_cores_per_node", "memory_mb_per_node", "gres", "heterogeneous",
+    "physical_cores_per_node", "memory_mb_per_node", "gpus_per_node", "gres", "heterogeneous",
 )
+
+#: the entry keys a node command fills, for every scheduler; one it did not
+#: give is ``None`` and listed in ``nodes_unknown``
+NODE_KEYS: Tuple[str, ...] = (
+    "allocated_nodes", "idle_nodes", "other_nodes", "total_nodes",
+    "cpus_per_node", "sockets_per_node", "cores_per_socket", "threads_per_core",
+    "physical_cores_per_node", "memory_mb_per_node", "gpus_per_node", "heterogeneous",
+)
+_SHAPE_KEYS = NODE_KEYS[4:-1]
 
 _AVAILABLE = {"UP": "up", "DOWN": "down", "DRAIN": "drain", "INACTIVE": "inact"}
 
@@ -519,6 +569,118 @@ def _entry(provider: str, command: str, name: Optional[str], known: Known,
     })
     entry.update(extra or {})
     return entry
+
+
+# --------------------------------------------------------------------- nodes
+
+#: one node as a reader returns it: ``name``, ``state`` (``idle``,
+#: ``allocated`` or ``other``, as sinfo's A/I/O), ``queues`` it is tied to,
+#: any :data:`_SHAPE_KEYS` it read, and ``fields`` (key -> native field)
+Node = Dict[str, Any]
+_STATE_ORDER = {"idle": 0, "allocated": 1, "other": 2}
+
+
+def _int(text: Any) -> Optional[int]:
+    text = str(text if text is not None else "").strip()
+    return int(text) if text.isdigit() else None
+
+
+_SIZE_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
+
+
+def _size_mb(text: Any, bare: Optional[int] = 1) -> Optional[int]:
+    """MiB in a size (``527941716kb``, ``257.5G``); a bare number counts ``bare`` bytes."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgtp]?b?)", str(text).strip().lower())
+    if match is None or (not match.group(2) and bare is None):
+        return None
+    unit = _SIZE_UNITS[match.group(2).rstrip("b")] if match.group(2) else (bare or 1)
+    return int(float(match.group(1)) * unit) >> 20
+
+
+def _idset(text: str) -> List[int]:
+    """The ids of an RFC 22 idset (``0-3,7``)."""
+    ids: List[int] = []
+    for part in text.strip().strip("[]").split(","):
+        low, _, high = part.strip().partition("-")
+        if low.isdigit() and (not high or high.isdigit()):
+            ids.extend(range(int(low), int(high or low) + 1))
+    return ids
+
+
+def node_summary(nodes: List[Node]) -> Dict[str, Any]:
+    """Counts and the smallest node's shape, as sinfo merges a partition."""
+    summary: Dict[str, Any] = {key: None for key in NODE_KEYS}
+    summary.update(allocated_nodes=0, idle_nodes=0, other_nodes=0,
+                   total_nodes=len(nodes), heterogeneous=None)
+    for node in nodes:
+        summary[f"{node['state']}_nodes"] += 1
+    for key in _SHAPE_KEYS:
+        values = {node[key] for node in nodes if node.get(key) is not None}
+        if values:
+            summary[key] = min(values)
+            summary["heterogeneous"] = bool(summary["heterogeneous"]) or len(values) > 1
+    return summary
+
+
+def read_nodes(queries: Tuple[List[str], ...], parse: Callable[[str], List[Node]],
+               ) -> Tuple[Optional[List[Node]], str, Optional[Dict[str, Any]]]:
+    """Nodes from the first query that answers, its command, and the error if none did."""
+    error: Optional[Dict[str, Any]] = None
+    for argv in queries:
+        stdout, error = _query(argv)
+        nodes = parse(stdout) if stdout is not None else None
+        if nodes:
+            return nodes, " ".join(argv), None
+        if stdout is not None:
+            error = {"command": " ".join(argv), "exit_code": 0,
+                     "output": "no nodes in the output: " + stdout[:1024]}
+    return None, " ".join(queries[0]), error
+
+
+def attach_nodes(provider: str, entries: List[Dict[str, Any]], nodes: Optional[List[Node]],
+                 command: str, count_field: str,
+                 error: Optional[Dict[str, Any]] = None) -> None:
+    """Give queue entries the node state of the scheduler's node command.
+
+    A queue that nodes name (``queues``) gets its own nodes
+    (``nodes_scope: partition``); any other queue, such as a PBS routing
+    queue, gets every node the command listed (``nodes_scope: scheduler``),
+    never an invented split. ``nodes`` ``None`` (the read failed) leaves
+    every key unknown, except a ``total_nodes`` the limits read gave.
+    """
+    own: Dict[str, List[Node]] = {}
+    for node in nodes or []:
+        for queue in node.get("queues") or ():
+            own.setdefault(queue, []).append(node)
+    for entry in entries:
+        fields: Dict[str, str] = {}
+        if nodes is None:
+            values: Dict[str, Any] = {key: None for key in NODE_KEYS}
+            values["total_nodes"] = entry.get("total_nodes")
+            limit_field = ((entry.get("limits_source") or {}).get("fields") or {}).get("total_nodes")
+            if values["total_nodes"] is not None and limit_field:
+                fields["total_nodes"] = f"{entry['limits_source']['command']} {limit_field}"
+            scope = None
+        else:
+            members = own.get(str(entry.get("partition")))
+            scope = "partition" if members else "scheduler"
+            values = node_summary(members or nodes)
+            for key in ("allocated_nodes", "idle_nodes", "other_nodes", "total_nodes"):
+                fields[key] = count_field
+            for node in members or nodes:
+                for key, native in (node.get("fields") or {}).items():
+                    fields.setdefault(key, native)
+        source: Dict[str, Any] = {
+            "provider": provider, "command": command,
+            "fields": {key: fields[key] for key in NODE_KEYS
+                       if key in fields and values[key] is not None},
+        }
+        if error:
+            source["error"] = error
+        entry.update(values)
+        entry.update({"nodes_scope": scope,
+                      "nodes_unknown": [key for key in NODE_KEYS if values[key] is None],
+                      "nodes_source": source})
 
 
 # --------------------------------------------------------------------- Slurm
@@ -713,7 +875,107 @@ def pbs_partitions() -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     if queues is None:
         return [], error
     server, _server_error = _query(["qstat", "-Bf"])
-    return pbs_entries(queues, server), None
+    entries = pbs_entries(queues, server)
+    nodes, command, node_error = read_nodes(PBS_NODE_QUERIES, parse_pbsnodes)
+    attach_nodes("pbs", entries, nodes, command, "state", node_error)
+    return entries, None
+
+
+#: ``-F json`` (PBS Pro 18+, OpenPBS) first; Torque and older PBS print text
+PBS_NODE_QUERIES: Tuple[List[str], ...] = (
+    ["pbsnodes", "-a", "-F", "json"],
+    ["pbsnodes", "-a"],
+)
+_PBS_BUSY = {"job-busy", "job-exclusive", "job-sharing", "resv-exclusive"}
+
+
+def _flatten(attributes: Dict[str, Any], prefix: str = "") -> Dict[str, str]:
+    flat: Dict[str, str] = {}
+    for key, value in attributes.items():
+        if isinstance(value, dict):
+            flat.update(_flatten(value, f"{prefix}{key}."))
+        else:
+            flat[f"{prefix}{key}"] = (",".join(map(str, value)) if isinstance(value, list)
+                                      else str(value))
+    return flat
+
+
+def _pbs_node(name: str, attributes: Dict[str, str]) -> Node:
+    """One vnode: PBS Pro ``resources_available.*``, else Torque ``np``/``gpus``/``status``."""
+    states = {item.strip() for item in attributes["state"].split(",") if item.strip()}
+    if states and states <= {"free"} | _PBS_BUSY:
+        busy = (states & _PBS_BUSY or attributes.get("jobs", "").strip()
+                or _int(attributes.get("resources_assigned.ncpus")))
+        state = "allocated" if busy else "idle"
+    else:
+        state = "other"
+    node: Node = {"name": name, "state": state, "fields": {},
+                  "queues": {attributes["queue"]} if attributes.get("queue") else set()}
+    physmem = re.search(r"(?:^|,)physmem=([^,]+)", attributes.get("status", ""))
+    if physmem:
+        attributes = {**attributes, "status physmem": physmem.group(1)}
+    for key, natives, convert in (
+        ("cpus_per_node", ("resources_available.ncpus", "np"), _int),
+        ("memory_mb_per_node", ("resources_available.mem", "status physmem"), _size_mb),
+        ("gpus_per_node", ("resources_available.ngpus", "gpus"), _int),
+    ):
+        for native in natives:
+            value = convert(attributes[native]) if native in attributes else None
+            if value is not None:
+                node[key], node["fields"][key] = value, native
+                break
+    # the node's resources were listed and name no GPU: the scheduler has none to give
+    torque = "np" in attributes
+    if "gpus_per_node" not in node and (torque or any(
+            key.startswith("resources_available.") for key in attributes)):
+        node["gpus_per_node"] = 0
+        node["fields"]["gpus_per_node"] = ("gpus" if torque else "resources_available.ngpus") + " absent"
+    return node
+
+
+def parse_pbsnodes(text: str) -> List[Node]:
+    """``pbsnodes -a`` (text or ``-F json``): one node per host.
+
+    Vnodes that share ``resources_available.host`` are one node: their
+    resources add up and the node takes its busiest state.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    raw: Dict[str, Dict[str, str]] = {}
+    if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
+        raw = {str(name): _flatten(attributes) for name, attributes in data["nodes"].items()
+               if isinstance(attributes, dict)}
+    else:
+        current: Optional[Dict[str, str]] = None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if not line[:1].isspace():
+                current = raw.setdefault(line.strip(), {})
+            elif current is not None and "=" in line:
+                key, _, value = line.partition("=")
+                current[key.strip()] = value.strip()
+    hosts: Dict[str, Node] = {}
+    for name, attributes in raw.items():
+        if "state" not in attributes:
+            continue
+        node = _pbs_node(name, attributes)
+        host = attributes.get("resources_available.host") or name
+        if host not in hosts:
+            hosts[host] = node
+            continue
+        merged = hosts[host]
+        if _STATE_ORDER[node["state"]] > _STATE_ORDER[merged["state"]]:
+            merged["state"] = node["state"]
+        merged["queues"] |= node["queues"]
+        for key in _SHAPE_KEYS:
+            if node.get(key) is not None:
+                merged[key] = (merged.get(key) or 0) + node[key]
+                if merged["fields"].get(key, " absent").endswith(" absent"):
+                    merged["fields"][key] = node["fields"][key]
+    return list(hosts.values())
 
 
 # ----------------------------------------------------------------------- LSF
@@ -820,7 +1082,113 @@ def lsf_partitions() -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     if queues is None:
         return [], error
     params, _params_error = _query(["bparams"])
-    return lsf_entries(queues, params), None
+    entries = lsf_entries(queues, params)
+    nodes, command, node_error = read_nodes((["bhosts", "-w"],), parse_bhosts)
+    if nodes is not None:
+        node_error = lsf_shape(nodes)
+        lsf_queue_hosts(parse_bqueues_long(queues), nodes)
+    attach_nodes("lsf", entries, nodes, command, "STATUS", node_error)
+    return entries, None
+
+
+#: ``bhosts -w`` STATUS of a host that runs jobs and takes no more
+_LSF_FULL = {"closed_Full", "closed_Excl", "closed_cu_excl"}
+
+
+def _table(text: str) -> Tuple[List[str], List[List[str]]]:
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    return (lines[0], lines[1:]) if lines else ([], [])
+
+
+def parse_bhosts(text: str) -> List[Node]:
+    """``bhosts -w``: each server host's state from STATUS and NJOBS."""
+    header, rows = _table(text)
+    if header[:2] != ["HOST_NAME", "STATUS"]:
+        return []
+    nodes = []
+    for row in rows:
+        values = dict(zip(header, row))
+        status, jobs = values.get("STATUS", ""), _int(values.get("NJOBS")) or 0
+        if status == "ok":
+            state = "allocated" if jobs else "idle"
+        elif status in _LSF_FULL or (status == "closed" and jobs):
+            state = "allocated"
+        else:
+            state = "other"
+        nodes.append({"name": row[0], "state": state, "queues": set(), "fields": {}})
+    return nodes
+
+
+def parse_lshosts(text: str) -> Dict[str, Dict[str, Tuple[Any, str]]]:
+    """``lshosts -w``: per host its ncpus, maxmem and, where printed, nprocs/ncores/nthreads."""
+    header, rows = _table(text)
+    shapes: Dict[str, Dict[str, Tuple[Any, str]]] = {}
+    for row in rows if header[:1] == ["HOST_NAME"] else []:
+        values = dict(zip(header, row))
+        shape: Dict[str, Tuple[Any, str]] = {}
+        for key, column, convert in (
+            ("cpus_per_node", "ncpus", _int),
+            ("memory_mb_per_node", "maxmem", lambda text: _size_mb(text, bare=None)),
+            ("sockets_per_node", "nprocs", _int),
+            ("cores_per_socket", "ncores", _int),
+            ("threads_per_core", "nthreads", _int),
+        ):
+            value = convert(values.get(column))
+            if value is not None:
+                shape[key] = (value, f"lshosts {column}")
+        if "sockets_per_node" in shape and "cores_per_socket" in shape:
+            shape["physical_cores_per_node"] = (
+                shape["sockets_per_node"][0] * shape["cores_per_socket"][0],
+                "lshosts nprocs*ncores")
+        shapes[row[0]] = shape
+    return shapes
+
+
+def parse_lshosts_gpu(text: str) -> Optional[Dict[str, int]]:
+    """``lshosts -gpu -w``: GPUs per host (one row per GPU; a GPU host's
+    later rows leave HOST_NAME blank)."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or lines[0].split()[:2] != ["HOST_NAME", "gpu_id"]:
+        return {} if re.search(r"no\s+gpu", text, re.IGNORECASE) else None
+    counts: Dict[str, int] = {}
+    host: Optional[str] = None
+    for line in lines[1:]:
+        if not line[:1].isspace():
+            host = line.split()[0]
+        if host is not None:
+            counts[host] = counts.get(host, 0) + 1
+    return counts
+
+
+def lsf_shape(nodes: List[Node]) -> Optional[Dict[str, Any]]:
+    """Fill hosts' cores, memory and GPUs from ``lshosts``; the first failed read."""
+    error: Optional[Dict[str, Any]]
+    stdout, error = _query(["lshosts", "-w"])
+    shapes = parse_lshosts(stdout) if stdout is not None else {}
+    gpu_out, gpu_error = _query(["lshosts", "-gpu", "-w"])
+    gpus = parse_lshosts_gpu(gpu_out) if gpu_out is not None else None
+    if gpus is None and gpu_error is None:
+        gpu_error = {"command": "lshosts -gpu -w", "exit_code": 0,
+                     "output": "no GPU table in the output: " + (gpu_out or "")[:1024]}
+    for node in nodes:
+        for key, (value, native) in shapes.get(node["name"], {}).items():
+            node[key], node["fields"][key] = value, native
+        if gpus is not None:
+            # the table lists every GPU LSF sees, so a host it omits has none
+            node["gpus_per_node"] = gpus.get(node["name"], 0)
+            node["fields"]["gpus_per_node"] = "lshosts -gpu"
+    return error or gpu_error
+
+
+def lsf_queue_hosts(queues: Dict[str, Dict[str, Any]], nodes: List[Node]) -> None:
+    """Tie hosts to a queue whose ``HOSTS`` names only hosts (``host+2`` preference
+    kept). ``all``, host groups (``name/``) and exclusions leave the queue untied."""
+    by_name = {node["name"]: node for node in nodes}
+    for name, queue in queues.items():
+        hosts = [re.sub(r"\+\d*$", "", host) for host in queue.get("hosts") or []]
+        if hosts and all(host in by_name for host in hosts):
+            for host in hosts:
+                by_name[host]["queues"].add(name)
 
 
 # ---------------------------------------------------------------------- Flux
@@ -908,10 +1276,82 @@ def flux_partitions() -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     for argv, nodes_field in FLUX_QUERIES:
         stdout, error = _query(argv)
         if stdout is not None and "NNODES" in stdout.split("\n", 1)[0]:
-            return flux_entries(stdout, " ".join(argv), nodes_field), None
+            entries = flux_entries(stdout, " ".join(argv), nodes_field)
+            nodes, command, node_error = read_nodes(FLUX_NODE_QUERIES, parse_flux_resource_list)
+            if nodes is not None:
+                node_error = flux_shape(nodes)
+            attach_nodes("flux", entries, nodes, command, "state", node_error)
+            return entries, None
         if stdout is not None:
             error = {"command": " ".join(argv), "exit_code": 0, "output": stdout[:1024]}
     return [], error
+
+
+#: the scheduler view per broker rank; flux-core without the ``queue`` field
+#: falls back to ranks alone (every queue then gets every node)
+FLUX_NODE_QUERIES: Tuple[List[str], ...] = (
+    ["flux", "resource", "list", "-n", "-o", "{state} {ranks} {queue}"],
+    ["flux", "resource", "list", "-n", "-o", "{state} {ranks}"],
+)
+_FLUX_STATES = {"free": "idle", "allocated": "allocated", "down": "other"}
+
+
+def parse_flux_resource_list(text: str) -> List[Node]:
+    """``flux resource list -o "{state} {ranks} {queue}"``: one node per rank.
+
+    A rank with some cores free and some allocated is in both rows, so it
+    counts allocated (sinfo's mixed); a down rank (drained, offline) is other.
+    """
+    ranks: Dict[int, Node] = {}
+    for line in text.splitlines():
+        parts = _ANSI.sub("", line).split(None, 2)
+        if len(parts) < 2 or parts[0] not in _FLUX_STATES:
+            continue
+        state = _FLUX_STATES[parts[0]]
+        queues = {queue for queue in (parts[2] if len(parts) > 2 else "").split(",") if queue}
+        for rank in _idset(parts[1]):
+            node = ranks.setdefault(rank, {"name": str(rank), "state": state,
+                                           "queues": set(), "fields": {}})
+            if _STATE_ORDER[state] > _STATE_ORDER[node["state"]]:
+                node["state"] = state
+            node["queues"] |= queues
+    return [ranks[rank] for rank in sorted(ranks)]
+
+
+def parse_flux_r(text: str) -> Dict[int, Tuple[int, int]]:
+    """``flux resource R`` (RFC 20): ``(cores, gpus)`` per broker rank."""
+    shapes: Dict[int, Tuple[int, int]] = {}
+    for item in json.loads(text)["execution"]["R_lite"]:
+        children = item.get("children") or {}
+        shape = (len(_idset(str(children.get("core", "")))),
+                 len(_idset(str(children.get("gpu", "")))))
+        for rank in _idset(str(item["rank"])):
+            shapes[rank] = shape
+    return shapes
+
+
+def flux_shape(nodes: List[Node]) -> Optional[Dict[str, Any]]:
+    """Fill ranks' cores and GPUs from ``flux resource R``; its error if that failed.
+
+    Flux schedules cores (hwloc Cores), so ``cpus_per_node`` and
+    ``physical_cores_per_node`` are both the core count. Flux tracks no memory.
+    """
+    stdout, error = _query(["flux", "resource", "R"])
+    if stdout is None:
+        return error
+    try:
+        shapes = parse_flux_r(stdout)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {"command": "flux resource R", "exit_code": 0,
+                "output": "not an RFC 20 resource set: " + stdout[:1024]}
+    for node in nodes:
+        shape = shapes.get(int(node["name"]))
+        if shape is not None:
+            for key, value, native in (("cpus_per_node", shape[0], "R_lite core"),
+                                       ("physical_cores_per_node", shape[0], "R_lite core"),
+                                       ("gpus_per_node", shape[1], "R_lite gpu")):
+                node[key], node["fields"][key] = value, native
+    return None
 
 
 #: provider -> reader for schedulers JARVIS reads queues from but cannot submit to

@@ -3962,10 +3962,17 @@ class JarvisCLI(ArgParse):
                 def limit(key, limits=limits, unknown=unknown):
                     return "unknown" if key in unknown else limits.get(key)
 
+                nodes_unknown = set(part.get("nodes_unknown") or [])
+
+                def node(key, part=part, nodes_unknown=nodes_unknown):
+                    return "unknown" if key in nodes_unknown else part.get(key)
+
+                scope = " (scheduler-wide)" if part.get("nodes_scope") == "scheduler" else ""
                 print(f"  {str(part['partition']):<14} default={part.get('default')} "
-                      f"idle={part.get('idle_nodes')}/{part.get('total_nodes')} "
-                      f"cpus/node={part.get('cpus_per_node')} "
-                      f"cores/node={part.get('physical_cores_per_node')} "
+                      f"idle={node('idle_nodes')}/{node('total_nodes')}{scope} "
+                      f"cpus/node={node('cpus_per_node')} "
+                      f"cores/node={node('physical_cores_per_node')} "
+                      f"gpus/node={node('gpus_per_node')} "
                       f"max_time={part.get('max_time')} "
                       f"nodes={limit('min_nodes')}-{limit('max_nodes')}")
             mpi = document.get("mpi") or {}

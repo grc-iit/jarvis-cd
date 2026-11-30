@@ -6,11 +6,13 @@ so it is safe on a login node:
 
 * ``provider``: the scheduler (``--provider``, else the client on PATH);
 * ``partitions``: state, default, node counts (allocated/idle/other/total),
-  CPUs and memory per node, gres, and limits (max/default time, min/max
+  CPUs, memory and GPUs per node, gres, and limits (max/default time, min/max
   nodes, QoS, allowed accounts). Slurm reads ``sinfo`` and ``scontrol show
   partition -o``; PBS ``qstat -Qf``/``-Bf``, LSF ``bqueues -l``/``bparams``
-  and Flux ``flux queue list`` give their queues the same ``limits`` keys
-  (see :mod:`jarvis_cd.core.queues`);
+  and Flux ``flux queue list`` give their queues the same ``limits`` keys,
+  and ``pbsnodes -a``, ``bhosts``/``lshosts`` and ``flux resource list``/``R``
+  the same node keys; a key nobody read is null and named in
+  ``nodes_unknown`` (see :mod:`jarvis_cd.core.queues`);
 * ``account``: what jarvis would submit with (``SBATCH_ACCOUNT``...);
 * ``mpi``: the Spack MPI candidates the installer would offer, the MPI
   launchers jarvis supports, and ``mpiexec`` on PATH;
@@ -203,6 +205,15 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
             issues.append(make_jarvis_issue(
                 kind="scheduler_query_failed", subject="scheduler",
                 message=f"{chosen} reported no partitions", identity={"provider": chosen}))
+        node_errors = {entry["nodes_source"]["error"]["command"]: entry["nodes_source"]["error"]
+                       for entry in document["partitions"]
+                       if (entry.get("nodes_source") or {}).get("error")}
+        for command, node_error in node_errors.items():
+            issues.append(make_jarvis_issue(
+                kind="scheduler_query_failed", subject="scheduler",
+                message=(f"{command} failed; the node keys each partition lists in "
+                         f"nodes_unknown were not read: {node_error.get('output') or ''}").strip(),
+                identity={"provider": chosen, "command": command}, details=node_error))
     if include_mpi:
         document["mpi"] = mpi_facts(issues)
     document["installed"] = site_installed(discover_site_spacks(), build, issues)
