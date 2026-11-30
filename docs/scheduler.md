@@ -993,8 +993,15 @@ source as the answer's `basis`. The person confirms, and JARVIS records
 
 **Limits** (measured when the check runs; env knobs in brackets):
 
-- `jobs` = clamp(⌊free cores × 0.25⌋, 1, 4), where free cores = cores (or
-  the cgroup CPU limit) − the 1-minute load
+- `jobs` = clamp(⌊free cores × 0.25⌋, 1, 4), where free cores is the
+  smaller of the node's free cores (cores − the node-wide 1-minute load,
+  which counts every user) and, under a cgroup v2 CPU limit, the person's
+  free quota (the limit − their own CPU use). Their use is the limiting
+  cgroup's `cpu.stat` `usage_usec` sampled twice 0.25 s apart, else the
+  count of their running processes; `limits.own_cpu_basis` says which, and
+  `free_cores_bound` (`node` or `your limit`) and `free_cores_text` (e.g.
+  `node: 241.4 free of 256 (load 14.6); your limit: 7.0 free of 8 cores
+  (using 1.0)`) say which bound applied
   [`JARVIS_LOGIN_CHECK_SHARE`, `JARVIS_LOGIN_CHECK_MAX_JOBS`]. It is applied
   as `spack -c config:build_jobs:<jobs>` and as `OMP_NUM_THREADS` /
   `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS`.
