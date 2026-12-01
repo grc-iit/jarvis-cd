@@ -5174,7 +5174,7 @@ class Pipeline:
             try:
                 # Use PkgArgParse to parse and convert arguments
                 # Parse arguments - prepend 'configure' command
-                argparse.parse(["configure"] + config_args)
+                argparse.parse(["configure"] + config_args, require=False)
                 converted_args = argparse.kwargs.copy()
 
                 # Update package configuration with converted values
@@ -5306,7 +5306,9 @@ class Pipeline:
 
         argparse = pkg_instance.get_argparse()
         try:
-            argparse.parse(["configure"] + config_args)
+            # The stored config already holds every earlier value, so a
+            # partial update must not fail on a required argument it omits.
+            argparse.parse(["configure"] + config_args, require=False)
             converted_args = argparse.kwargs.copy()
             explicit_names = set(argparse.provided_args)
             missing = sorted(explicit_names - set(converted_args))
@@ -5321,6 +5323,12 @@ class Pipeline:
 
             if not hasattr(pkg_instance, "configure"):
                 raise ValueError(f"Package {pkg_id} has no configure method")
+
+            self._validate_required_config(
+                pkg_def["pkg_type"],
+                {**working_config, **explicit_args},
+                explicit_only=True,
+            )
 
             # Package configuration may create files or validate cross-field state.
             # Do not mutate the durable pipeline definition until it succeeds.
@@ -6063,6 +6071,10 @@ class Pipeline:
         # instead of hardcoding paths.
         merged_config = self._expand_env_in_config(merged_config)
 
+        # Defaults are collected without enforcing required arguments, so
+        # check them here against what the pipeline actually gives.
+        self._validate_required_config(pkg_type, merged_config, explicit_only=True)
+
         return {
             "pkg_type": pkg_type,
             "pkg_id": pkg_id,
@@ -6091,8 +6103,12 @@ class Pipeline:
     def _get_package_default_config(self, package_spec: str) -> Dict[str, Any]:
         """
         Get default configuration values for a package by parsing with PkgArgParse.
-        Equivalent to calling 'configure' with no parameters.
+        Equivalent to calling 'configure' with no parameters, except that
+        required arguments are not enforced: there are no values yet to check.
+        Callers check them against the complete config with
+        ``_validate_required_config``.
         """
+        argparse = None
         try:
             # Create a temporary package definition to load the package
             temp_pkg_def = {
@@ -6108,11 +6124,14 @@ class Pipeline:
 
             # Use PkgArgParse to get defaults by parsing 'configure' with no args
             argparse = pkg_instance.get_argparse()
-            argparse.parse(["configure"])
+            argparse.parse(["configure"], require=False)
             default_config = argparse.kwargs
 
             return default_config
 
+        except SystemExit as e:
+            detail = getattr(argparse, "error_message", None) or e
+            raise ValueError(f"Failed to load package '{package_spec}': {detail}")
         except Exception as e:
             # Package loading failure should be fatal - cannot add package to pipeline
             raise ValueError(f"Failed to load package '{package_spec}': {e}")
@@ -6200,12 +6219,20 @@ class Pipeline:
         for package in self.packages:
             self._validate_package_interceptor_references(package)
 
-    def _validate_required_config(self, package_spec: str, config: Dict[str, Any]):
+    def _validate_required_config(
+        self,
+        package_spec: str,
+        config: Dict[str, Any],
+        explicit_only: bool = False,
+    ):
         """
         Validate that all required configuration parameters have values.
 
         :param package_spec: Package specification
         :param config: Configuration dictionary
+        :param explicit_only: Check only parameters declaring ``required: True``,
+            the set PkgArgParse enforces, rather than also treating
+            ``default=None`` as required
         :raises ValueError: If required parameters are missing or None
         """
         try:
@@ -6236,7 +6263,7 @@ class Pipeline:
                         # unconditionally required. PkgArgParse already treats
                         # the explicit ``required`` field as authoritative.
                         required = menu_item.get("required")
-                        if required is None:
+                        if required is None and not explicit_only:
                             required = default_value is None
                         if (
                             name

@@ -227,6 +227,50 @@ class TestPipelineCoverage(unittest.TestCase):
         self.assertIsInstance(result, dict)
         self.assertGreater(len(result), 0)
 
+    def _required_menu_package(self):
+        from jarvis_cd.util.pkg_argparse import PkgArgParse
+
+        menu = [
+            {"name": "nprocs", "type": int, "required": True},
+            {"name": "input", "type": str, "required": True},
+            {"name": "ppn", "type": int, "default": 1},
+        ]
+        return SimpleNamespace(
+            configure_menu=lambda: menu,
+            get_argparse=lambda: PkgArgParse("req", menu),
+        )
+
+    def test_default_config_does_not_enforce_required_arguments(self):
+        """Collecting defaults succeeds for a package declaring required args."""
+        pipeline = self._make_pipeline("defcfg_required")
+        with patch.object(
+            pipeline,
+            "_load_package_instance",
+            return_value=self._required_menu_package(),
+        ):
+            result = pipeline._get_package_default_config("demo.req")
+        self.assertEqual(result, {"ppn": 1})
+
+    def test_package_definition_checks_required_against_pipeline_values(self):
+        """Given required values pass; an omitted one fails by name."""
+        pipeline = self._make_pipeline("pkgdef_required")
+        with patch.object(
+            pipeline,
+            "_load_package_instance",
+            return_value=self._required_menu_package(),
+        ):
+            entry = pipeline._process_package_definition(
+                {"pkg_type": "demo.req", "nprocs": 2, "input": "case.dat"}, "req"
+            )
+            self.assertEqual(entry["config"]["nprocs"], 2)
+            with self.assertRaisesRegex(
+                ValueError,
+                "Missing required configuration parameters for demo.req: input",
+            ):
+                pipeline._process_package_definition(
+                    {"pkg_type": "demo.req", "nprocs": 2}, "req"
+                )
+
     def test_append_rejects_unknown_package_setting_atomically(self):
         """Invalid package settings cannot leave a partially appended step."""
         pipeline = self._make_pipeline("append_unknown")
