@@ -909,36 +909,80 @@ def _node_spec(node: Mapping[str, Any], by_hash: Mapping[str, Mapping[str, Any]]
     return text
 
 
+def _edge_deptypes(edge: Mapping[str, Any]) -> Optional[set]:
+    """An edge's dependency types (``parameters.deptypes``; ``type`` in older
+    JSON), or None when the document does not say."""
+    types = (edge.get("parameters") or {}).get("deptypes")
+    if types is None:
+        types = edge.get("type")
+    if isinstance(types, str):
+        return {types}
+    return {str(item) for item in types} if isinstance(types, list) else None
+
+
 def parse_spec_nodes(
     nodes: Sequence[Mapping[str, Any]],
     installed: Container[str] = (),
     upstream: Container[str] = (),
+    roots: Optional[Sequence[str]] = None,
 ) -> List[SpecNode]:
     """A concretized DAG, root first, with each node's status.
 
     ``installed`` and ``upstream`` are the full hashes ``spack find`` lists
     (all trees, and upstream trees); a node carrying ``external`` is an
     external whatever the database says.
+
+    Only the nodes Spack needs are kept, as Spack itself counts them: every
+    edge below a node it must build, and only the link and run edges below
+    an installed, upstream or external node. Spack keeps no build-only
+    dependency of a spec it already has (a reused upstream ``mesa`` has no
+    ``py-mako``), so such a node is neither missing nor built. ``roots`` are
+    the DAG's root hashes; by default the first node and every node nothing
+    depends on.
     """
     by_hash = {str(node.get("hash")): node for node in nodes}
-    provides: Dict[str, List[str]] = {}
-    for node in nodes:
-        for edge in node.get("dependencies") or []:
-            for virtual in (edge.get("parameters") or {}).get("virtuals") or []:
-                bucket = provides.setdefault(str(edge.get("hash")), [])
-                if virtual not in bucket:
-                    bucket.append(str(virtual))
-    result: List[SpecNode] = []
-    for node_hash, node in by_hash.items():
-        if not node_hash or not node.get("name"):
-            continue
-        status = (
+    depended = {
+        str(edge.get("hash")) for node in nodes for edge in node.get("dependencies") or []
+    }
+
+    def status_of(node_hash: str, node: Mapping[str, Any]) -> str:
+        return (
             "external" if node.get("external")
             else "upstream" if node_hash in upstream
             else "installed" if node_hash in installed
             else "missing"
         )
-        result.append(SpecNode(status, node_hash, str(node["name"]), _node_spec(node, by_hash),
+
+    if roots is None:
+        roots = [key for index, key in enumerate(by_hash) if index == 0 or key not in depended]
+    needed: set = set()
+    provides: Dict[str, List[str]] = {}
+    pending = [str(key) for key in roots]
+    while pending:
+        node_hash = pending.pop()
+        if node_hash in needed or node_hash not in by_hash:
+            continue
+        needed.add(node_hash)
+        node = by_hash[node_hash]
+        build = status_of(node_hash, node) == "missing"
+        for edge in node.get("dependencies") or []:
+            types = _edge_deptypes(edge)
+            if types is None or (types & {"link", "run"}) or (build and "build" in types):
+                child = str(edge.get("hash"))
+                pending.append(child)
+                for virtual in (edge.get("parameters") or {}).get("virtuals") or []:
+                    bucket = provides.setdefault(child, [])
+                    if virtual not in bucket:
+                        bucket.append(str(virtual))
+    ordered = [str(key) for key in roots if str(key) in needed]
+    ordered += [key for key in by_hash if key in needed and key not in ordered]
+    result: List[SpecNode] = []
+    for node_hash in ordered:
+        node = by_hash[node_hash]
+        if not node_hash or not node.get("name"):
+            continue
+        result.append(SpecNode(status_of(node_hash, node), node_hash, str(node["name"]),
+                               _node_spec(node, by_hash),
                                tuple(provides.get(node_hash, ())), str(node.get("version") or "")))
     return result
 
@@ -4122,7 +4166,10 @@ def _sync_spack_environment_locked(
         stage = "concretize"
         concretized: List[SpecNode] = []
         if completed.returncode == 0:
-            concretized = parse_spec_nodes(environment.lock_nodes(), *planner._database())
+            concretized = parse_spec_nodes(
+                environment.lock_nodes(), *planner._database(),
+                roots=[root["hash"] for root in environment.lock_roots() or []] or None,
+            )
             guard = planner.compiler_guard(
                 concretized, origin="spack concretize",
                 evidence=[f"spack -e {env_dir} concretize -f", str(environment.lock_path)],
@@ -4167,10 +4214,21 @@ def _sync_spack_environment_locked(
             [node.to_dict() for node in concretized if not node.present]
             or [item for _p, e in missing for item in e["missing"]],
         )
+        # The verify reads the DAG this install concretized and built (the
+        # lock), not a fresh ``spack spec`` of the query.
+        lock_nodes = environment.lock_nodes() if roots is not None else []
+        database = planner._database() if lock_nodes else ((), ())
+        root_of = {
+            package: root["hash"]
+            for (package, _entry), root in zip(resolved, roots or [])
+        }
         for package, entry in missing:
             missing_before = [item["name"] for item in entry["missing"]]
-            verify = planner._spec(shlex.split(entry["spec"]))
-            nodes = planner.spec_nodes(verify.stdout or "") if verify.returncode == 0 else []
+            if lock_nodes and package in root_of:
+                nodes = parse_spec_nodes(lock_nodes, *database, roots=[root_of[package]])
+            else:
+                verify = planner._spec(shlex.split(entry["spec"]))
+                nodes = planner.spec_nodes(verify.stdout or "") if verify.returncode == 0 else []
             if not nodes:
                 entry["status"] = "failed"
                 entry["error"] = "could not re-verify the installed spec"

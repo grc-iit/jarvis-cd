@@ -897,7 +897,9 @@ earlier recorded one site answer per cost class
   A build through the pipeline's Spack environment records `build_seconds`
   as the install's wall clock when it built one package, else each
   package's measured nodes;
-- for a build with known missing nodes, the sum of their measured
+- for a build with known missing nodes (the nodes Spack would build: see
+  [pipeline_tests.md → Find-first Spack installs](pipeline_tests.md#find-first-spack-installs);
+  build-only dependencies of reused specs are not among them), the sum of their measured
   `node_build_seconds`; the estimate is unknown while any of them was never
   built here, and `unmeasured` lists those nodes;
 - for a build with no node list, a prior `build_seconds` of the package;
