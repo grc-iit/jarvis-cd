@@ -1266,7 +1266,10 @@ Each parameter in `_configure_menu()` supports these fields:
 - **`default`**: Default value
 - **`choices`**: List of valid options
 - **`aliases`**: Alternative parameter names
-- **`required`**: Whether parameter is mandatory
+- **`required`**: Whether parameter is mandatory. JARVIS checks it against the
+  package's complete config (pipeline YAML values over defaults, or the stored
+  config plus a `pkg conf` update), and a missing one fails with
+  `Missing required configuration parameters for <pkg>: <names>`.
 
 ### Configuration Access
 

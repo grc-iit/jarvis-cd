@@ -358,8 +358,14 @@ class ArgParse:
         self.print_command_help(cmd_name)
         sys.exit(1)
 
-    def parse(self, args: List[str]) -> Dict[str, Any]:
-        """Parse the argument list"""
+    def parse(self, args: List[str], require: bool = True) -> Dict[str, Any]:
+        """Parse the argument list.
+
+        :param require: Enforce ``required`` arguments. Callers that only
+            collect defaults, or parse a partial update to a config held
+            elsewhere, pass False and check required values against the
+            complete config themselves.
+        """
         self.kwargs = {}
         self.provided_args = set()
         self.error_message = None
@@ -426,11 +432,13 @@ class ArgParse:
             return {}
 
         try:
-            return self._parse_command_args(cmd_name, remaining_args)
+            return self._parse_command_args(cmd_name, remaining_args, require)
         except ValueError as e:
             self._print_param_error(str(e), cmd_name)
 
-    def _parse_command_args(self, cmd_name: str, args: List[str]) -> Dict[str, Any]:
+    def _parse_command_args(
+        self, cmd_name: str, args: List[str], require: bool = True
+    ) -> Dict[str, Any]:
         """Parse arguments for a specific command"""
         if cmd_name not in self.command_args:
             # If no args defined, treat all as remainder
@@ -654,7 +662,7 @@ class ArgParse:
                     i += 1
 
         # Check required args
-        for arg_spec in arg_specs:
+        for arg_spec in arg_specs if require else []:
             if arg_spec.get("required", False) and arg_spec["name"] not in self.kwargs:
                 self._print_param_error(
                     f"Required argument '{arg_spec['name']}' not provided", cmd_name
