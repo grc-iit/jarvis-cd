@@ -388,3 +388,65 @@ def rank_threads(
     record["override"] = ("set the variable in the package's or pipeline's env, or "
                           "JARVIS_MPI_THREADS=off to set none")
     return record
+
+
+#: OpenMP placement of a bound rank's threads: one thread per core of its own
+BIND_VARIABLES = {"OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"}
+
+_OFF = {"off", "0", "false", "no"}
+
+
+def rank_binding(
+    threads: Optional[Dict[str, Any]],
+    rank_env: Dict[str, Any],
+    environ: Mapping[str, str],
+    launcher: Optional[str],
+    preset: Optional[Dict[str, str]],
+) -> Optional[Dict[str, Any]]:
+    """Decide whether each rank is bound to its own cores; see ``rank_threads``.
+
+    A rank the allocation gives more than one core (``threads_per_rank > 1``)
+    is bound to that many whole cores (``cores_per_rank``, i.e.
+    ``cpus_per_rank`` hardware threads) in its launcher's terms, and its
+    OpenMP threads go one per core (``OMP_PROC_BIND=spread``,
+    ``OMP_PLACES=cores``; a value in the rank env or the environment is kept).
+    One core per rank keeps the launcher's default placement. ``preset``
+    names a binding the pipeline or launcher environment already sets, which
+    is kept with nothing added. ``JARVIS_MPI_BIND=off`` binds nothing.
+    Returns the record (None outside an allocation); the launcher adds its
+    ``args``.
+    """
+    if threads is None:
+        return None
+    record: Dict[str, Any] = {"schema_version": "jarvis.launch-binding.v1",
+                              "launcher": launcher, "applied": False}
+    switch = str(rank_env.get("JARVIS_MPI_BIND") or environ.get("JARVIS_MPI_BIND")
+                 or "").strip().lower()
+    cores = threads.get("threads_per_rank")
+    if switch in _OFF:
+        record["reason"] = "JARVIS_MPI_BIND=off"
+    elif threads.get("disabled"):
+        record["reason"] = "JARVIS_MPI_THREADS=off: no cores per rank were worked out"
+    elif not isinstance(cores, int) or cores <= 1:
+        record["reason"] = "one core per rank: the launcher's default placement"
+    elif preset is not None:
+        record.update(reason="a binding the pipeline or launcher environment sets",
+                      kept=preset)
+    elif launcher is None:
+        record["reason"] = "this launcher has no binding JARVIS knows"
+    else:
+        per_core = int((threads.get("threads_per_core") or {}).get("value") or 1)
+        record.update(applied=True, cores_per_rank=cores, cpus_per_rank=cores * per_core,
+                      set={}, kept={})
+        for name, value in BIND_VARIABLES.items():
+            if rank_env.get(name) not in (None, ""):
+                record["kept"][name] = {"value": str(rank_env[name]), "from": "rank_env"}
+            elif environ.get(name):
+                rank_env[name] = environ[name]
+                record["kept"][name] = {"value": environ[name], "from": "environment"}
+            else:
+                rank_env[name] = value
+                record["set"][name] = value
+    record["override"] = ("bind in the pipeline's mpi_cmd or env (the launcher's own "
+                          "options), or JARVIS_MPI_BIND=off to bind nothing")
+    return record

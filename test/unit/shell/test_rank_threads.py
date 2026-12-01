@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from jarvis_cd.shell.exec_info import MpiExecInfo
-from jarvis_cd.shell.mpi_exec import OpenMpiExec
+from jarvis_cd.shell.mpi_exec import CrayMpichExec, IntelMpiExec, MpichExec, OpenMpiExec
 from jarvis_cd.util import placement
 from jarvis_cd.util.hostfile import Hostfile
 from jarvis_cd.util.placement import THREAD_VARIABLES, rank_threads
@@ -112,6 +112,57 @@ def test_launch_passes_threads_to_ranks_and_records_them():
     assert launch.placement["threads"] is launch.threads
     assert launch.launch_record()["threads"]["threads_per_rank"] == 10
     assert "OMP_NUM_THREADS" not in package_env
+
+
+def _launch(cls, ppn=1, mpi_cmd=None, env=None, extra=None):
+    """A dry-run launch of 2 ranks on 2 hosts with 40 CPUs each."""
+    hosts = ["ares-comp-21", "ares-comp-22"]
+    info = MpiExecInfo(nprocs=2, ppn=ppn, hostfile=Hostfile(hosts=hosts, find_ips=False),
+                       env=dict(env or {}), mpi_cmd=mpi_cmd, dry_run=True)
+    names = (*THREAD_VARIABLES, "OMP_PROC_BIND", "OMP_PLACES", "JARVIS_MPI_BIND")
+    environ = {k: v for k, v in os.environ.items() if k not in names}
+    environ.update(SLURM, **(extra or {}))
+    with patch.dict(os.environ, environ, clear=True), \
+            patch.object(cls, "_collect_launch_net", return_value=None):
+        return cls("./myapp", info)
+
+
+def test_a_rank_with_many_cores_is_bound_to_its_own(monkeypatch):
+    monkeypatch.setattr(placement, "node_threads_per_core",
+                        lambda: {"value": 2, "source": "sysfs"})
+    launch = _launch(OpenMpiExec)
+    cmd = launch.get_cmd()
+    assert "--map-by ppr:1:node:PE=20:OVERSUBSCRIBE --bind-to core" in cmd
+    assert "--oversubscribe" not in cmd and "-npernode" not in cmd
+    assert '-x OMP_PLACES="cores"' in cmd and '-x OMP_PROC_BIND="spread"' in cmd
+    binding = launch.launch_record()["binding"]
+    assert binding["applied"] and binding["cores_per_rank"] == 20
+    assert binding["cpus_per_rank"] == 40
+    assert launch.placement["binding"] is binding
+
+
+def test_each_launcher_binds_in_its_own_terms():
+    assert "-ppn 1 -bind-to core:40" in _launch(MpichExec).get_cmd()
+    assert "--ppn 1 --depth=40 --cpu-bind depth" in _launch(CrayMpichExec).get_cmd()
+    intel = _launch(IntelMpiExec).get_cmd()
+    assert '-genv I_MPI_PIN_DOMAIN="40:compact"' in intel and "-bind-to" not in intel
+
+
+def test_a_binding_already_set_is_kept():
+    launch = _launch(OpenMpiExec, mpi_cmd="mpiexec --bind-to none")
+    assert launch.binding["kept"] == {"setting": "--bind-to", "from": "mpi_cmd"}
+    assert "--oversubscribe" in launch.get_cmd() and "OMP_PLACES" not in launch.get_cmd()
+    launch = _launch(MpichExec, extra={"HYDRA_BINDING": "socket"})
+    assert launch.binding["kept"]["from"] == "environment"
+    launch = _launch(OpenMpiExec, env={"OMP_PLACES": "threads"})
+    assert launch.binding["kept"]["OMP_PLACES"] == {"value": "threads", "from": "rank_env"}
+    assert not _launch(OpenMpiExec, extra={"JARVIS_MPI_BIND": "off"}).binding["applied"]
+
+
+def test_one_core_per_rank_keeps_todays_command():
+    launch = _launch(OpenMpiExec, extra={"SLURM_JOB_CPUS_PER_NODE": "1(x2)"})
+    assert launch.binding["applied"] is False
+    assert "--oversubscribe" in launch.get_cmd() and "-npernode 1" in launch.get_cmd()
 
 
 def test_a_ppn_that_does_not_fit_is_refused_not_changed():
