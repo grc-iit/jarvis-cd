@@ -149,12 +149,14 @@ class Needs:
         }
 
 
+# As Spack's lexer reads a node: a version list or compiler never holds "/",
+# which always starts a DAG hash (``pkg@1.0/abc``, ``pkg%gcc@12/abc``).
 _TOKEN = re.compile(
     r"\s*(?:"
-    r"(?P<at>@=?[^\s+~%^@]+)"
+    r"(?P<at>@=?[^\s+~%^@/]+)"
     r"|(?P<plus>\+\+?[A-Za-z0-9_][\w.-]*)"
     r"|(?P<tilde>~~?[A-Za-z0-9_][\w.-]*)"
-    r"|(?P<pct>%[^\s^]+)"
+    r"|(?P<pct>%[^\s^/]+)"
     r"|(?P<hash>/[a-z0-9]+)"
     r"|(?P<kv>[A-Za-z0-9_][\w.-]*==?[^\s^]+)"
     r"|(?P<name>[A-Za-z0-9_][\w.-]*)"
@@ -843,25 +845,34 @@ def _run_spack(executable: str, args: Sequence[str], root: Any = None) -> Tuple[
     return completed.returncode, completed.stdout or ""
 
 
+def parse_repo_list(output: str) -> set:
+    """The namespaces ``spack repo list`` prints (``<namespace> <path>`` lines)."""
+    return {parts[0] for parts in (line.split() for line in output.splitlines())
+            if len(parts) >= 2 and parts[1].startswith("/")}
+
+
 def registered_namespaces(executable: str, root: Any = None) -> Optional[set]:
     """The repo namespaces the Spack at ``root`` has configured (None if unknown)."""
     rc, output = _run_spack(executable, ["repo", "list"], root)
     if rc != 0:
         return None
-    return {parts[0] for parts in (line.split() for line in output.splitlines())
-            if len(parts) >= 2 and parts[1].startswith("/")}
+    return parse_repo_list(output)
 
 
 def spack_load_scope(prefix: Any, spack_hash: str, registered: Optional[set]
                      ) -> Optional[str]:
-    """The config scope JARVIS loads a site Spack install through, or None.
+    """The config scope JARVIS loads a Spack install through, or None.
 
-    An install built from a recipe repo the site Spack no longer configures
-    (``Unknown namespace``) still carries that repo, archived by Spack in
-    ``<prefix>/.spack/repos/<namespace>``. JARVIS writes a ``repos.yaml``
-    naming those archived repos into a scope of its own and passes it with
-    ``spack -C`` for that one command; the person's Spack config is never
-    written. None when every namespace is configured (or it can't be told).
+    An install built from a recipe repo the loading Spack does not configure
+    (``Unknown namespace``: a site copy whose repo the site Spack dropped, or
+    a JARVIS build from another pipeline's ``install_repos``) still carries
+    that repo, archived by Spack in ``<prefix>/.spack/repos/<namespace>``.
+    The site method and the spack method's load
+    (``EnvironmentManager.capture_spack_environment``) both use it. JARVIS
+    writes a ``repos.yaml`` naming those archived repos into a scope of its
+    own and passes it with ``spack -C`` for that one command; the person's
+    Spack config is never written. None when every namespace is configured
+    (or it can't be told).
     """
     if not prefix or registered is None:
         return None

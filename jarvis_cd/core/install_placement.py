@@ -53,7 +53,11 @@ PLACEMENT_SCHEMA = "jarvis.install-placement.v1"
 GRAPH_SECTION = "install_placement"
 GRAPH_SCHEMA = "jarvis.resource-graph.install-placement.v1"
 GRAPH_ENTRY_KEYS = ("constraint", "basis", "answered_by", "answered_at", "issue_id",
-                    "recorded_in")
+                    "recorded_in", "covers_long_checks")
+#: a site's login_limited check answer given while no check here was timed
+#: long records ``covers_long_checks: false``; a check timed long then goes to
+#: a compute job (this source suffix) unless its package override says otherwise
+UNCOVERED_LONG_CHECK = "its login_limited covers checks timed short or never timed"
 
 #: JSON merged over the measured login-host sample (proofs and tests only)
 SAMPLE_ENV = "JARVIS_LOGIN_HOST_SAMPLE"
@@ -192,13 +196,44 @@ def _cgroup_limits() -> Optional[Dict[str, Any]]:
         current = current.parent
     if cpu_cores is None and memory_max is None:
         return {"cpu_cores": None, "memory_max_mb": None, "path": relative}
-    return {
+    found: Dict[str, Any] = {
         "cpu_cores": round(cpu_cores, 2) if cpu_cores is not None else None,
         "memory_max_mb": memory_max // 2**20 if memory_max is not None else None,
         "memory_used_mb": memory_used // 2**20 if memory_used is not None else None,
         "path": relative,
         "limited_at": where,
     }
+    if "cpu" in where:
+        used = _cgroup_cpu_used(Path(where["cpu"]))
+        if used is not None:
+            found["cpu_used_cores"] = used
+            found["cpu_used_basis"] = (f"cpu.stat usage_usec over {CPU_SAMPLE_SECONDS:g} s "
+                                       f"at {where['cpu']}")
+    return found
+
+
+#: interval over which the CPU-limited cgroup's own CPU use is sampled
+CPU_SAMPLE_SECONDS = 0.25
+
+
+def _cgroup_cpu_used(path: Path) -> Optional[float]:
+    """Cores the cgroup that holds the CPU limit is using now (two cpu.stat reads)."""
+    def usage() -> Tuple[int, float]:
+        for line in (path / "cpu.stat").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key == "usage_usec":
+                return int(value), time.monotonic()
+        raise ValueError("no usage_usec")
+
+    try:
+        first, start = usage()
+        time.sleep(CPU_SAMPLE_SECONDS)
+        second, end = usage()
+    except (OSError, ValueError):
+        return None
+    if end <= start:
+        return None
+    return round(max(0, second - first) / 1e6 / (end - start), 2)
 
 
 def measure_login_host() -> Dict[str, Any]:
@@ -232,13 +267,57 @@ def measure_login_host() -> Dict[str, Any]:
     return sample
 
 
+def _free_cores(sample: Mapping[str, Any]) -> Dict[str, Any]:
+    """Free cores here now: the smaller of the node's and the person's limit's.
+
+    The node bound is the node's cores minus its 1-minute load (every user's).
+    A cgroup CPU limit is the person's own quota, so its bound is that limit
+    minus the person's own CPU use: the limiting cgroup's measured use when
+    sampled, else the count of the person's running processes.
+    """
+    node_cores = float(sample.get("cores") or 1)
+    load = sample.get("load") or []
+    load1 = float(load[0]) if load else 0.0
+    node_free = max(0.0, node_cores - load1)
+    node_text = f"node: {node_free:.1f} free of {node_cores:g} (load {load1:.1f})"
+    found: Dict[str, Any] = {"node_cores": node_cores, "load1": load1,
+                             "node_free": node_free, "limit_cores": None,
+                             "limit_free": None, "own_cpu_used": None,
+                             "own_cpu_basis": None}
+    cgroup = sample.get("cgroup") or {}
+    own = sample.get("own_processes") or {}
+    if not cgroup.get("cpu_cores"):
+        return {**found, "cores": node_cores, "free": node_free, "bound": "node",
+                "text": node_text + "; no CPU limit of yours here"}
+    limit = float(cgroup["cpu_cores"])
+    if cgroup.get("cpu_used_cores") is not None:
+        used: Optional[float] = float(cgroup["cpu_used_cores"])
+        basis = str(cgroup.get("cpu_used_basis") or "cgroup cpu.stat usage")
+        use_text = f"using {used:.1f}"
+    elif own.get("running") is not None:
+        used = float(own["running"])
+        basis = "your running processes (state R)"
+        use_text = f"{int(used)} of your processes running"
+    else:
+        used, basis, use_text = None, "not measured", "your use not measured"
+    limit_free = max(0.0, limit - (used or 0.0))
+    limit_text = f"your limit: {limit_free:.1f} free of {limit:g} cores ({use_text})"
+    bound = "your limit" if limit_free < node_free else "node"
+    return {**found, "limit_cores": limit, "limit_free": limit_free,
+            "own_cpu_used": used, "own_cpu_basis": basis,
+            "cores": min(node_cores, limit), "free": min(node_free, limit_free),
+            "bound": bound, "text": f"{node_text}; {limit_text}"}
+
+
 def limits_for(sample: Mapping[str, Any]) -> Dict[str, Any]:
     """The concurrency, priority and memory bound for work on this host now.
 
-    ``jobs`` is a share of the cores free right now (cores, or the cgroup's
-    CPU limit, minus the 1-minute load), at least 1 and at most a modest
-    ceiling; the memory bound is a share of the free memory. ``defer`` is set
-    (with reasons) when the host is too busy: then the work goes to a job.
+    ``jobs`` is a share of the cores free right now, at least 1 and at most a
+    modest ceiling. Free cores are the smaller of the node's free cores (cores
+    minus the node-wide 1-minute load) and, under a cgroup CPU limit, the
+    person's free quota (the limit minus their own measured CPU use). The
+    memory bound is a share of the free memory. ``defer`` is set (with
+    reasons) when the host is too busy: then the work goes to a job.
     """
     share = _env_float("JARVIS_LOGIN_CHECK_SHARE", 0.25)
     ceiling = max(1, int(_env_float("JARVIS_LOGIN_CHECK_MAX_JOBS", 4)))
@@ -247,13 +326,9 @@ def limits_for(sample: Mapping[str, Any]) -> Dict[str, Any]:
     mem_share = _env_float("JARVIS_LOGIN_CHECK_MEM_SHARE", 0.25)
     mem_ceiling = _env_float("JARVIS_LOGIN_CHECK_MAX_MEM_MB", 8192)
     max_running = int(_env_float("JARVIS_LOGIN_CHECK_MAX_OWN_RUNNING", 8))
-    cores = float(sample.get("cores") or 1)
+    cpu = _free_cores(sample)
+    cores, free = cpu["cores"], cpu["free"]
     cgroup = sample.get("cgroup") or {}
-    if cgroup.get("cpu_cores"):
-        cores = min(cores, float(cgroup["cpu_cores"]))
-    load = sample.get("load") or []
-    load1 = float(load[0]) if load else 0.0
-    free = max(0.0, cores - load1)
     available = sample.get("available_mb")
     if cgroup.get("memory_max_mb") is not None:
         room = int(cgroup["memory_max_mb"]) - int(cgroup.get("memory_used_mb") or 0)
@@ -261,8 +336,9 @@ def limits_for(sample: Mapping[str, Any]) -> Dict[str, Any]:
     own = sample.get("own_processes") or {}
     reasons: List[str] = []
     if free < min_free:
-        reasons.append(f"{free:.1f} free cores (load {load1:g} on {cores:g}) is below "
-                       f"{min_free:g}")
+        limited = "the node" if cpu["bound"] == "node" else "your CPU limit"
+        reasons.append(f"{free:.1f} free cores is below {min_free:g}, limited by "
+                       f"{limited} ({cpu['text']})")
     if available is not None and available < min_mem:
         reasons.append(f"{available} MB free memory is below {min_mem:g} MB")
     if own.get("running") is not None and int(own["running"]) >= max_running:
@@ -283,8 +359,17 @@ def limits_for(sample: Mapping[str, Any]) -> Dict[str, Any]:
         "memory_mb": memory_mb,
         "effective_cores": round(cores, 2),
         "free_cores": round(free, 2),
+        "free_cores_bound": cpu["bound"],
+        "free_cores_text": cpu["text"],
+        "node_free_cores": round(cpu["node_free"], 2),
+        "limit_free_cores": (round(cpu["limit_free"], 2)
+                             if cpu["limit_free"] is not None else None),
+        "own_cpu_used": cpu["own_cpu_used"],
+        "own_cpu_basis": cpu["own_cpu_basis"],
         "available_mb": available,
         "rule": (f"jobs = clamp(floor(free_cores x {share:g}), 1, {ceiling}); "
+                 "free_cores = min(node cores - node load, your CPU limit - your "
+                 "CPU use); "
                  f"memory = clamp(free_mb x {mem_share:g}, {min_mem:g}, "
                  f"{mem_ceiling:g}) MB (address-space limit on each Spack process); "
                  f"defer when free cores < {min_free:g}, free memory < {min_mem:g} MB "
@@ -605,6 +690,18 @@ def _provenance(entry: Mapping[str, Any]) -> Dict[str, Any]:
     return {key: entry.get(key) for key in GRAPH_ENTRY_KEYS if entry.get(key) is not None}
 
 
+def measured_long(est: Mapping[str, Any]) -> bool:
+    """Whether ``est`` was timed at this site and is over the short threshold."""
+    return est.get("seconds") is not None and est.get("class") == LONG
+
+
+def uncovered_long_check(phase: str, entry: Mapping[str, Any],
+                         est: Mapping[str, Any]) -> bool:
+    """A login_limited check answer that does not cover this check timed long."""
+    return (phase == "check" and entry.get("constraint") == LOGIN_LIMITED
+            and entry.get("covers_long_checks") is False and measured_long(est))
+
+
 def _describe(record: Mapping[str, Any]) -> str:
     who = ", ".join(str(part) for part in (
         f"answered by {record['answered_by']}" if record.get("answered_by") else None,
@@ -633,13 +730,21 @@ def recommend(phase: str, cost_class: str, limits: Mapping[str, Any],
     other phase still informs it where the order of cost does: a check
     recorded ``compute_job`` means the heavier build goes to a job too, and
     a build recorded ``login_limited`` means the lighter check may run here.
-    Otherwise cost and load decide. This is only a recommendation: the
-    question still offers every choice.
+    Otherwise cost and load decide; a check never timed here runs here when
+    the host is not busy, so its time is measured. This is only a
+    recommendation: the question still offers every choice.
     """
     graph_answers = graph_answers or {}
     busy = ("the login host is busy now: " + "; ".join(limits.get("defer_reasons") or [])
             if limits.get("defer") else None)
     record = _recorded(phase, cost_class, site_entries, graph_answers)
+    if record is not None and uncovered_long_check(phase, record, est):
+        return COMPUTE_JOB, (
+            f"this site recorded {_describe(record)}, answered while no check here was "
+            f"timed long; this check was timed at {est.get('human')} (over "
+            f"{est.get('short_up_to_seconds'):g} s), so a short compute job keeps the "
+            "login host light"), {**record, "source": f"{record['source']} "
+                                  f"({UNCOVERED_LONG_CHECK})"}
     if record is not None:
         reason = f"this site recorded {_describe(record)}"
         if busy and record["constraint"] == LOGIN_LIMITED:
@@ -664,7 +769,17 @@ def recommend(phase: str, cost_class: str, limits: Mapping[str, Any],
         if cost_class == SHORT:
             return LOGIN_LIMITED, (
                 f"estimated {est.get('human')} concretization and {limits.get('free_cores')} "
-                "free cores here: checking now saves a queue wait"), heuristic
+                "free cores here"
+                + (f" ({limits['free_cores_text']})" if limits.get("free_cores_text") else "")
+                + ": checking now saves a queue wait"), heuristic
+        if est.get("seconds") is None:
+            return LOGIN_LIMITED, (
+                "a check is one Spack concretization, never timed at this site; it runs "
+                f"here now, niced ({limits.get('nice')}) with {limits.get('jobs')} job(s) "
+                "within the limits here"
+                + (f" ({limits['free_cores_text']})" if limits.get("free_cores_text") else "")
+                + f", and its time is recorded in {COSTS_NAME} so later checks are "
+                "placed by it"), heuristic
         return COMPUTE_JOB, (
             f"estimated {est.get('human')} concretization: a short compute job keeps "
             "the login host light"), heuristic
@@ -1007,7 +1122,12 @@ class PlacementResolver:
         from jarvis_cd.core.spack_install import make_issue
 
         limits = self.limits
-        worst = max(packages, key=lambda item: item["estimate"].get("seconds") or 1e12)
+        if phase == "check":
+            # a check timed long outranks one never timed: the known cost decides
+            worst = max(packages, key=lambda item: (measured_long(item["estimate"]),
+                                                    item["estimate"].get("seconds") or 1e12))
+        else:
+            worst = max(packages, key=lambda item: item["estimate"].get("seconds") or 1e12)
         cost_class = worst["estimate"]["class"]
         graph = self.graph_answers()
         choice, reason, basis = recommend(phase, cost_class, limits, self.site_entries(),
@@ -1025,6 +1145,12 @@ class PlacementResolver:
                         f"covers every package, these and later ones: {names}; a package "
                         f"override places one package otherwise. Recommended: {choice} "
                         f"({reason}).")
+            if (phase == "check"
+                    and any(p["estimate"].get("seconds") is None for p in packages)
+                    and not measured_long(worst["estimate"])):
+                question += (" A login_limited answer covers checks timed short or never "
+                             "timed here; a check later timed long goes to a compute job "
+                             "unless its package override says login_limited.")
         issue = make_issue(
             kind=PLACEMENT_KIND, package=str(getattr(self.ppl, "name", "") or ""),
             subject=subject, scope="site",
@@ -1089,10 +1215,15 @@ class PlacementResolver:
             f"{limits['ionice']}, memory {limits['memory_mb']} MB"
             + (f"; deferred: {'; '.join(limits['defer_reasons'])}" if limits["defer"] else ""),
         ]
+        text = limits.get("free_cores_text")
+        if text and not any(text in reason for reason in limits["defer_reasons"]):
+            lines.append(f"free cores: {limits.get('free_cores')} ({text})")
         cgroup = sample.get("cgroup") or {}
         if cgroup.get("cpu_cores") or cgroup.get("memory_max_mb"):
             lines.append(f"site cgroup limit: {cgroup.get('cpu_cores')} cores, "
-                         f"{cgroup.get('memory_max_mb')} MB")
+                         f"{cgroup.get('memory_max_mb')} MB"
+                         + (f"; your CPU use measured from {limits['own_cpu_basis']}"
+                            if limits.get("own_cpu_basis") else ""))
         if queue.get("measured"):
             lines.append(f"a 1-node job would start in {queue.get('wait')} "
                          f"({queue.get('start_at')})")
@@ -1143,11 +1274,22 @@ class PlacementResolver:
                 f"{json.dumps(synced)}\n")
         resolved: Dict[str, Dict[str, Any]] = {}
         pending: Dict[bool, List[Dict[str, Any]]] = {}
+        estimates = {
+            str(pkg_def.get("pkg_id")): estimate(
+                phase, spec_name(pkg_def), self.costs,
+                None if missing is None else missing.get(str(pkg_def.get("pkg_id"))))
+            for pkg_def in pkg_defs}
+        # a login_limited check answer given while a check here was never timed
+        # and none was timed long does not cover checks later timed long
+        site_extra: Dict[str, Any] = {"phase": phase}
+        if (phase == "check"
+                and any(e.get("seconds") is None for e in estimates.values())
+                and not any(measured_long(e) for e in estimates.values())):
+            site_extra["covers_long_checks"] = False
         for pkg_def in pkg_defs:
             pkg_id = str(pkg_def.get("pkg_id"))
             name = spec_name(pkg_def)
-            est = estimate(phase, name, self.costs,
-                           None if missing is None else missing.get(pkg_id))
+            est = estimates[pkg_id]
             override = self.override_issue(phase, name)
             item = {"pkg_id": pkg_id, "spec_name": name, "estimate": est,
                     "override_issue_id": override["issue_id"]}
@@ -1165,17 +1307,19 @@ class PlacementResolver:
                     choice, source = answer["constraint"], "package_answer"
             subject = site_subject(phase)
             if choice is None:
-                choice, source = self._site_choice(phase, est["class"], site)
+                choice, source = self._site_choice(phase, est["class"], site, est)
             if choice is None:
                 probe = self.site_issue(phase, [item])
                 answer = self._answer(probe)
                 if answer is not None:
-                    self._record(probe, answer, {"phase": phase})
-                    site = self.site_entries_after_record(site, subject, answer)
+                    extra = (site_extra if answer["constraint"] == LOGIN_LIMITED
+                             else {"phase": phase})
+                    self._record(probe, answer, extra)
+                    site = self.site_entries_after_record(site, subject, answer, extra)
                     choice, source = answer["constraint"], "site_answer"
                 else:
                     site = self._legacy_answers(phase, site)
-                    choice, source = self._site_choice(phase, est["class"], site)
+                    choice, source = self._site_choice(phase, est["class"], site, est)
             if choice is None:
                 default = os.environ.get(DEFAULT_ENV[phase], "").strip().lower()
                 if default in (LOGIN_LIMITED, COMPUTE_JOB):
@@ -1198,6 +1342,15 @@ class PlacementResolver:
                     f"the site's login_limited build answer covers {name} "
                     f"({est['human']}, long); answer its package override "
                     f"{override['issue_id']} with compute_job to build it in a job")
+                log = getattr(self.context, "log", None)
+                if callable(log):
+                    log(f"install placement: {item['note']}\n")
+            if UNCOVERED_LONG_CHECK in str(source):
+                item["note"] = (
+                    f"the site's login_limited check answer was given while no check "
+                    f"here was timed long; {name}'s check was timed at {est['human']} "
+                    f"(long), so it runs in a compute job; answer its package override "
+                    f"{override['issue_id']} with login_limited to check it here")
                 log = getattr(self.context, "log", None)
                 if callable(log):
                     log(f"install placement: {item['note']}\n")
@@ -1225,13 +1378,16 @@ class PlacementResolver:
         }
 
     def _site_choice(self, phase: str, cost_class: str,
-                     site: Mapping[str, Mapping[str, Any]]
+                     site: Mapping[str, Mapping[str, Any]],
+                     est: Optional[Mapping[str, Any]] = None
                      ) -> Tuple[Optional[str], Optional[str]]:
         """The site's recorded choice for ``phase``, and where it came from.
 
         The per-phase subject covers every package. Entries 58cd5b1a recorded
         per cost class still count: when they agree they cover every package
-        too; when they differ, each still covers its own class.
+        too; when they differ, each still covers its own class. A login_limited
+        check answer recorded with ``covers_long_checks: false`` gives
+        ``compute_job`` for a check timed long (``est``).
         """
         subject = site_subject(phase)
         found: Optional[Tuple[str, Mapping[str, Any]]] = None
@@ -1259,6 +1415,8 @@ class PlacementResolver:
                 {"issue_id": entry.get("issue_id"), "kind": PLACEMENT_KIND,
                  "subject": key, "scope": "site"}, entry,
                 source="decisions_file", path=self.decisions.path)
+        if est is not None and uncovered_long_check(phase, entry, est):
+            return COMPUTE_JOB, f"{source} ({UNCOVERED_LONG_CHECK})"
         return str(entry["constraint"]), source
 
     def _legacy_answers(self, phase: str, site: Dict[str, Dict[str, Any]]
@@ -1300,9 +1458,13 @@ class PlacementResolver:
 
     @staticmethod
     def site_entries_after_record(site: Dict[str, Dict[str, Any]], subject: str,
-                                  answer: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+                                  answer: Mapping[str, Any],
+                                  extra: Optional[Mapping[str, Any]] = None
+                                  ) -> Dict[str, Dict[str, Any]]:
         updated = dict(site)
         updated[subject] = {"constraint": answer["constraint"], "subject": subject}
+        if extra is not None and "covers_long_checks" in extra:
+            updated[subject]["covers_long_checks"] = extra["covers_long_checks"]
         return updated
 
     def evidence(self) -> Dict[str, Any]:

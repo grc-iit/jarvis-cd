@@ -862,6 +862,16 @@ When a site's `login_limited` build answer covers a `long` build, the
 package's placement carries a `note` (also logged) naming its override
 issue, so the person can send that one build to a job.
 
+A site's `login_limited` check answer given while some pending check was
+never timed here and none was timed long is recorded with
+`covers_long_checks: false` (the question says so). It covers checks timed
+short or never timed; a check later timed long resolves to `compute_job`
+without a new question, its source ends in "its login_limited covers checks
+timed short or never timed", and a `note` names the package override to
+answer `login_limited` to check that package here anyway. When the question
+lists several checks, a check timed long outranks one never timed for the
+recommendation. Answers recorded without the field cover every check.
+
 **Answers recorded before the per-phase key.** jarvis-cd 58cd5b1a and
 earlier recorded one site answer per cost class
 (`install_placement.<phase>.short` / `.long`). They still count:
@@ -892,7 +902,8 @@ earlier recorded one site answer per cost class
   built here, and `unmeasured` lists those nodes;
 - for a build with no node list, a prior `build_seconds` of the package;
 - otherwise unknown. JARVIS keeps no per-package or per-node guesses: an
-  unknown cost counts as `long`.
+  unknown cost counts as `long` (a check never timed here is still
+  recommended `login_limited`, see below).
 
 The class is `short` up to `JARVIS_PLACEMENT_SHORT_CHECK_SECONDS` (300) or
 `JARVIS_PLACEMENT_SHORT_BUILD_SECONDS` (1800), else `long`.
@@ -915,7 +926,12 @@ applies:
 3. otherwise cost and load:
    - when the login host is busy now (see `defer` below): `compute_job`;
    - a short check: `login_limited` (it saves a queue wait);
-   - a long check: `compute_job`;
+   - a check never timed at this site (unknown cost): `login_limited`. A
+     check is one Spack concretization; it runs here niced and within the
+     limits, and its time is recorded in `install-costs.json`, so later
+     checks are placed by a measurement rather than a guess. Every site's
+     first check of a package is such a check;
+   - a check timed long: `compute_job`;
    - a short build: `compute_job` until the site has answered
      `login_limited` for builds. Login builds stay an option the person
      picks, because many sites' admins object to compiling on login nodes;
@@ -993,8 +1009,15 @@ source as the answer's `basis`. The person confirms, and JARVIS records
 
 **Limits** (measured when the check runs; env knobs in brackets):
 
-- `jobs` = clamp(⌊free cores × 0.25⌋, 1, 4), where free cores = cores (or
-  the cgroup CPU limit) − the 1-minute load
+- `jobs` = clamp(⌊free cores × 0.25⌋, 1, 4), where free cores is the
+  smaller of the node's free cores (cores − the node-wide 1-minute load,
+  which counts every user) and, under a cgroup v2 CPU limit, the person's
+  free quota (the limit − their own CPU use). Their use is the limiting
+  cgroup's `cpu.stat` `usage_usec` sampled twice 0.25 s apart, else the
+  count of their running processes; `limits.own_cpu_basis` says which, and
+  `free_cores_bound` (`node` or `your limit`) and `free_cores_text` (e.g.
+  `node: 241.4 free of 256 (load 14.6); your limit: 7.0 free of 8 cores
+  (using 1.0)`) say which bound applied
   [`JARVIS_LOGIN_CHECK_SHARE`, `JARVIS_LOGIN_CHECK_MAX_JOBS`]. It is applied
   as `spack -c config:build_jobs:<jobs>` and as `OMP_NUM_THREADS` /
   `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS`.
@@ -1370,6 +1393,64 @@ in `provenance/launch-NNN/launch.json` (and inside `placement`):
 
 `kept` names each variable left as found and `from` (`rank_env` or
 `environment`).
+
+## Rank CPU binding
+
+Thread counts alone leave placement to the launcher's default, and Open MPI
+5 binds a rank to one core when `np <= 2` and to one package when `np > 2`:
+20 OpenMP threads of a 2-node, 1-rank-per-node job then share one core.
+So inside an allocation, when a rank gets more than one core
+(`threads_per_rank > 1` above), every MPI exec binds each rank to its own
+`threads_per_rank` whole cores, in its launcher's terms:
+
+| Launcher | Binding |
+|----------|---------|
+| Open MPI | `--map-by ppr:<ranks per node>:node:PE=<cores>:OVERSUBSCRIBE --bind-to core` (replaces `-npernode` and `--oversubscribe`, which Open MPI 5 would reject as a second mapping). PRRTE binds no rank across CPU packages, so a rank needing more cores than one package has (e.g. one rank on a 2 × 10-core node) gets `--map-by ppr:<ranks per node>:node:OVERSUBSCRIBE --bind-to none` and keeps its node's CPUs, its threads pinned one per core by the OpenMP variables below (`bound_to: node` in the record) |
+| MPICH (Hydra) | `-bind-to core:<cores>` (`-map-by` follows it) |
+| Intel MPI | `I_MPI_PIN_DOMAIN=<cores × threads per core>:compact` in the rank env (`-genv`) |
+| Cray MPICH (PALS) | `--depth=<cores> --cpu-bind depth` (one CPU id per core where hyperthread siblings are numbered after the cores) |
+
+A bound rank's threads go one per core: `OMP_PROC_BIND=spread` and
+`OMP_PLACES=cores` in the rank env, unless the rank env or the environment
+has them (kept, as for the thread counts). JARVIS starts no ranks through
+`srun`; the agent Open MPI's daemons start through `srun` asks for the
+job's whole node (`--whole`) and no step binding, so the daemon can bind its
+ranks to any of the node's cores.
+
+Nothing is added when:
+
+- a rank gets one core (or the CPUs were not read): today's placement;
+- the pipeline binds already: a binding option in `mpi_cmd` (Open MPI
+  `--bind-to`/`--map-by`/`--rankfile`/`--cpu-set`/`--cpus-per-rank`, Hydra
+  `-bind-to`/`-map-by`/`-binding`, PALS `--cpu-bind`/`--depth`) or a binding
+  variable in the rank env or the launcher's environment
+  (`OMPI_MCA_`/`PRTE_MCA_` binding or mapping policy, `HYDRA_BINDING`,
+  `HYDRA_MAPPING`, `I_MPI_PIN*`, `PALS_CPU_BIND`, `PALS_DEPTH`): recorded as
+  `kept`;
+- `JARVIS_MPI_BIND=off` is in the environment or the package's env;
+- `JARVIS_MPI_THREADS=off`.
+
+A bound launch adds the binding to its `jarvis:` stderr line, e.g.
+`jarvis: OMP_NUM_THREADS=8 ... per rank (2 ranks/node, cpus from
+SLURM_JOB_CPUS_PER_NODE); each rank bound to its own 8 cores (16 CPUs) by
+--map-by ppr:2:node:PE=8:OVERSUBSCRIBE --bind-to core, OMP_PROC_BIND=spread
+OMP_PLACES=cores` (`each rank's threads pinned one per core of its node
+(...)` when the rank is wider than a package, or `rank binding kept:
+<setting> (from <source>)`), and
+records it as `binding` (`jarvis.launch-binding.v1`) in `launch.json` (and
+inside `placement`):
+
+```json
+{"schema_version": "jarvis.launch-binding.v1", "launcher": "openmpi",
+ "applied": true, "cores_per_rank": 8, "cpus_per_rank": 16,
+ "set": {"OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"}, "kept": {},
+ "bound_to": "cores",
+ "args": ["--map-by ppr:2:node:PE=8:OVERSUBSCRIBE", "--bind-to core"],
+ "override": "..."}
+```
+
+Unbound, `applied` is false with the `reason` (and `kept` with `setting`
+and `from` when the pipeline's binding was kept).
 
 ## Execution cleanup and pipeline destruction
 

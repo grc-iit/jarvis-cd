@@ -230,6 +230,9 @@ def capture_launch(launch: Any, cwd: Optional[str] = None) -> None:
             # Thread counts each rank got (OMP/OPENBLAS/MKL_NUM_THREADS)
             # and where they came from; see util.placement.rank_threads.
             "threads": getattr(launch, "threads", None),
+            # Whether each rank was bound to its own cores, by which launcher
+            # options; see util.placement.rank_binding.
+            "binding": getattr(launch, "binding", None),
             "rank_env": redact_environment(env),
         }
         (launch_dir / "launch.json").write_text(

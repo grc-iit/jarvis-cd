@@ -24,8 +24,10 @@ jarvis sched info --provider slurm +no_mpi +json
 | `+json` | Print the document as one JSON line |
 
 It runs only light, short reads, so it is safe on a login node: on Slurm
-`sinfo` and `scontrol show partition -o`; on PBS `qstat -Qf` and `qstat -Bf`;
-on LSF `bqueues -l` and `bparams`; on Flux `flux queue list`. It also runs
+`sinfo` and `scontrol show partition -o`; on PBS `qstat -Qf`, `qstat -Bf` and
+`pbsnodes -a` (`-F json` first); on LSF `bqueues -l`, `bparams`, `bhosts -w`,
+`lshosts -w` and `lshosts -gpu -w`; on Flux `flux queue list`,
+`flux resource list` and `flux resource R`. It also runs
 `spack find` (once kept to the MPI providers, then once per Spack root for
 `installed`) and `spack config get packages`, reads the module system's
 record (Lmod's spider record, else Environment Modules' `module -t avail`),
@@ -58,18 +60,25 @@ raise it too.
 | `site_skills[]` | the site's skills: `name`, `description`, `path`, `sha256`, `source` (`site` when the site publishes it beside its graph, `jarvis` for JARVIS's own; see [site-skills.md](site-skills.md)) |
 | `issues[]` | what is missing, see below |
 
-Each `partitions[]` entry (Slurm) comes from `sinfo`, with the per-node rows
-of one partition merged:
+Each `partitions[]` entry is one partition or queue. Its node fields come
+from the scheduler's node command (Slurm `sinfo`, with the per-node rows of
+one partition merged; PBS, LSF and Flux [below](#pbs-lsf-and-flux-queues)),
+with the same keys and meaning on every scheduler:
 
 | Field | Meaning |
 |-------|---------|
 | `partition`, `default`, `available` | the name, whether it is the default (`*`), and its state (`up`) |
-| `allocated_nodes`, `idle_nodes`, `other_nodes`, `total_nodes` | node counts |
-| `max_time`, `max_time_s` | the time limit as Slurm prints it, and in seconds |
-| `cpus_per_node`, `memory_mb_per_node`, `gres` | per-node resources. `cpus_per_node` counts hardware threads (Slurm CPUs) |
+| `allocated_nodes`, `idle_nodes`, `other_nodes`, `total_nodes` | node counts: allocated (busy or partly used), idle (free), other (down, drained, offline, unreachable) |
+| `max_time`, `max_time_s` | the time limit as the scheduler prints it, and in seconds |
+| `cpus_per_node`, `memory_mb_per_node` | per-node resources. `cpus_per_node` counts what the scheduler hands out (Slurm CPUs are hardware threads) |
+| `gpus_per_node` | GPUs per node (Slurm: the `gpu` counts in `gres`) |
+| `gres` | Slurm's generic resources as `sinfo` prints them (Slurm only) |
 | `sockets_per_node`, `cores_per_socket`, `threads_per_core` | the node layout (`sinfo` `%X`, `%Y`, `%Z`) |
 | `physical_cores_per_node` | `sockets_per_node` × `cores_per_socket`: physical cores, without hyperthreads. Size one MPI rank per core from this, not from `cpus_per_node` |
-| `heterogeneous` | `true` when the partition's nodes differ. The per-node fields then give the smallest node, so a job sized from them fits on any node of the partition |
+| `heterogeneous` | `true` when the nodes differ. The per-node fields then give the smallest node, so a job sized from them fits on any node counted |
+| `nodes_scope` | `partition` when the counts are this queue's own nodes; `scheduler` when the queue maps to no node set and the counts are every node the node command lists; `null` when the node read failed |
+| `nodes_unknown` | the node fields above that were not read: they are `null`, never `0` |
+| `nodes_source` | where the node fields came from: `provider`, `command`, `fields` (each known key's native field) and, when the read failed, `error` (`command`, `exit_code`, `output`) |
 | `limits` | the per-job limits, with the same keys for every scheduler (see [Queue limits](#queue-limits)) |
 | `limits_unknown` | the `limits` keys the scheduler did not report |
 | `limits_source` | where the limits came from: `provider`, `command`, `fields` (each known key's native field) and, when the read failed, `error` (`command`, `exit_code`, `output`) |
@@ -77,9 +86,7 @@ of one partition merged:
 #### PBS, LSF and Flux queues
 
 JARVIS submits to PBS, LSF and Flux through PSI/J, and `sched info` reads their
-queues. Each queue is one `partitions[]` entry with the same fields. Only
-`partition`, `default`, `available`, `total_nodes`, `max_time` and the three
-`limits` fields are filled; the per-node fields are `null`.
+queues and nodes. Each queue is one `partitions[]` entry with the same fields.
 
 | Scheduler | Queues and limits from | Default queue from | Extra fields |
 |-----------|------------------------|--------------------|--------------|
@@ -90,6 +97,28 @@ queues. Each queue is one `partitions[]` entry with the same fields. Only
 `default` is `null` when the default queue could not be read. Flux without
 named queues has a single anonymous queue: `partition` is `null` and
 `default` is `true`.
+
+The node fields come from each scheduler's own node command:
+
+| Scheduler | Command | Node state | CPUs, memory, GPUs | Queue's own nodes |
+|-----------|---------|------------|--------------------|-------------------|
+| PBS | `pbsnodes -a -F json`, else `pbsnodes -a` (Torque) | `state`: `free` is idle, unless the node has `jobs` or assigned CPUs; `job-busy`, `job-exclusive`, `job-sharing`, `resv-exclusive` are allocated; anything else (`down`, `offline`, `busy`, `stale`, `unknown`...) is other | `resources_available.ncpus`, `.mem`, `.ngpus` (Torque: `np`, `status` `physmem`, `gpus`). Vnodes sharing `resources_available.host` add up to one node | the nodes whose `queue` names it |
+| LSF | `bhosts -w`, `lshosts -w`, `lshosts -gpu -w` | `STATUS`: `ok` is idle, or allocated when `NJOBS` > 0; `closed_Full`, `closed_Excl`, `closed_cu_excl` are allocated; other `closed_*`, `unavail`, `unreach` are other | `lshosts` `ncpus`, `maxmem` (and `nprocs`, `ncores`, `nthreads` where printed); GPUs from `lshosts -gpu` | the hosts its `HOSTS` names, when it names only hosts |
+| Flux | `flux resource list -o "{state} {ranks} {queue}"` (older flux-core: without `{queue}`), `flux resource R` | per broker rank: `free` is idle, partly or wholly `allocated` is allocated, `down` (drained, offline) is other | cores and GPUs from `R` `R_lite` (`cpus_per_node` = `physical_cores_per_node` = cores). Flux tracks no memory: `memory_mb_per_node` is unknown | the ranks `{queue}` lists for it |
+
+A queue that maps to no node set gets the whole scheduler's nodes, with
+`nodes_scope: scheduler`, never an invented split. That covers a PBS routing
+queue, a queue whose nodes are chosen by resource or hook rather than by
+`queue`, an LSF queue on `all` hosts, host groups or exclusions, and a Flux
+virtual or anonymous queue. Its own node count, where the scheduler gives one,
+stays in `limits.total_nodes`.
+
+A node that lists its resources but no GPUs has `gpus_per_node: 0`
+(`nodes_source.fields` names it `... absent`): the scheduler has no GPU to
+hand out there. When the node command fails, or prints no nodes, every node
+field is `null` and in `nodes_unknown`, `nodes_source.error` holds the raw
+error, and a `scheduler_query_failed` issue names the command. A
+`total_nodes` the queue read gave stays.
 
 #### Queue limits
 
@@ -193,7 +222,7 @@ site home is not asked about: Spack's reuse answers from it.
 |--------|--------|------|
 | `scheduler_missing` | `jarvis.issue.v1` | no scheduler client on `PATH` and no `--provider` |
 | `scheduler_unsupported` | `jarvis.issue.v1` | JARVIS cannot submit to this provider (`details.supported` lists the ones it can) |
-| `scheduler_query_failed` | `jarvis.issue.v1` | the provider reported no partitions, or a queue or limits read failed (`details` holds the raw `command`, `exit_code` and `output`) |
+| `scheduler_query_failed` | `jarvis.issue.v1` | the provider reported no partitions, or a queue, limits or node read failed (`details` holds the raw `command`, `exit_code` and `output`; a failed node read leaves the node fields in `nodes_unknown`) |
 | `resource_graph_net_missing` (and the other network issues) | `jarvis.issue.v1` | the resource graph has no usable `net` section, as `jarvis rg net +json` reports it. A legacy list-form `net` is read and gives the advisory `resource_graph_net_legacy` instead; a `net` or graph file that can't be read gives `resource_graph_net_unreadable` with the error (see [Resource graph network](resource-graph-network.md)). `net.form` says which |
 | `spack_missing` | `jarvis.install-issue.v1` | JARVIS has no Spack. It is the same issue, with the same `issue_id` and `site_spacks[]`, that `ppl install +check` raises (see [Missing Spack](pipeline_tests.md#missing-spack-spack_missing)) |
 | `jarvis_not_initialized` | `jarvis.issue.v1` | `JARVIS_ROOT` has no `jarvis_config.yaml`. The rest of the document is still filled in, and the command still exits 0; `field` is `JARVIS_ROOT` and `remedy` says to run `jarvis init` once on that root. Pipeline commands refuse until then |
