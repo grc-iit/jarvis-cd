@@ -844,7 +844,10 @@ class Pkg:
         submitting host with the pipeline's values over the menu defaults. Raise
         ``ValueError`` naming what is wrong; it becomes a ``configuration_invalid``
         check error. It must not touch the file system or read the host: the
-        package runs elsewhere. The default accepts everything.
+        package runs elsewhere. The default accepts everything. An ``ImportError``
+        raised here (or by ``deployment_contract``) becomes a
+        ``package_dependency_missing`` error: the check runs in the Python START
+        uses, so a module missing now is missing at START.
         """
 
     def describe_deployment(self) -> Optional[Dict[str, Any]]:

@@ -947,11 +947,14 @@ The document holds:
 | `configuration_rule_violated` | error | a package's `configuration_rules` requirement is unmet; `field` names the parameter, `details` holds the rule, the unmet condition and the value |
 | `service_port_conflict` | error | two services listen on the same port on overlapping nodes |
 | `package_unloadable` | error | the package cannot be loaded |
+| `configuration_invalid` | error | the package's `check_config` raised `ValueError` |
+| `package_dependency_missing` | error | the package's `check_config` or deployment contract cannot import a module; the check runs in the Python `ppl start` uses, so START would fail the same way. `identity` names the `module` and that `python` |
 | `coupling_invalid` | error | a [`couplings:`](#couplings-between-packages) entry names an unknown id or kind |
 | `service_after_batch` | warning | a service starts only after a foreground batch step has finished |
 | `service_blocks_pipeline` | warning | a service starts in the foreground before batch steps |
 | `host_slice_overlap` | warning | a sliced service shares nodes with a batch step |
 | `deployment_contract_invalid` | warning | the package's deployment contract raised |
+| `configuration_check_failed` | warning | the package's `check_config` raised something other than `ValueError` or `ImportError` |
 
 A coupled service-plus-solver pipeline puts the service first, so it starts
 in the background and beside the solver. It gives each step its own
