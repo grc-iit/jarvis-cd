@@ -22,6 +22,7 @@ def _no_smt(monkeypatch):
     """One hardware thread per core unless a test says otherwise."""
     monkeypatch.setattr(placement, "node_threads_per_core",
                         lambda: {"value": 1, "source": "test"})
+    monkeypatch.setattr(placement, "node_cores_per_package", lambda: 40)
 
 
 def test_threads_count_whole_cores_on_smt_nodes(monkeypatch):
@@ -139,6 +140,18 @@ def test_a_rank_with_many_cores_is_bound_to_its_own(monkeypatch):
     assert binding["applied"] and binding["cores_per_rank"] == 20
     assert binding["cpus_per_rank"] == 40
     assert launch.placement["binding"] is binding
+
+
+def test_open_mpi_leaves_a_rank_wider_than_a_package_to_openmp(monkeypatch):
+    # PRRTE refuses PE=20 on 2 x 10-core packages; the rank keeps its node
+    monkeypatch.setattr(placement, "node_threads_per_core",
+                        lambda: {"value": 2, "source": "sysfs"})
+    monkeypatch.setattr(placement, "node_cores_per_package", lambda: 10)
+    launch = _launch(OpenMpiExec)
+    assert "--map-by ppr:1:node:OVERSUBSCRIBE --bind-to none" in launch.get_cmd()
+    assert "PE=" not in launch.get_cmd()
+    assert launch.binding["bound_to"] == "node"
+    assert launch.binding["set"] == {"OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"}
 
 
 def test_each_launcher_binds_in_its_own_terms():

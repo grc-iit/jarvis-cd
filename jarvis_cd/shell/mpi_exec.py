@@ -161,11 +161,12 @@ class LocalMpiExec(LocalExec):
     BIND_OPTIONS: tuple = ()
     BIND_ENV = re.compile(r'(?!)')
 
-    def bind_args(self, cores: int, cpus: int):
-        """``(options, rank env)`` binding each rank to ``cores`` whole cores.
+    def bind_args(self, record):
+        """``(options, rank env)`` binding each rank to ``record['cores_per_rank']``
+        whole cores (``cpus_per_rank`` hardware threads).
 
-        ``cpus`` is the same in hardware threads. Launchers JARVIS can bind
-        override this.
+        Launchers JARVIS can bind override this; one that cannot bind the
+        rank to its cores sets ``record['bound_to']`` and ``record['note']``.
         """
         return [], {}
 
@@ -196,7 +197,8 @@ class LocalMpiExec(LocalExec):
                               self._binding_preset())
         if record is None or not record.get('applied'):
             return record
-        args, env = self.bind_args(record['cores_per_rank'], record['cpus_per_rank'])
+        record['bound_to'] = 'cores'
+        args, env = self.bind_args(record)
         for name, value in env.items():
             if rank_env.get(name) in (None, ''):
                 rank_env[name] = value
@@ -215,8 +217,12 @@ class LocalMpiExec(LocalExec):
             parts.append(f"{values} per rank ({threads['ranks_per_node']} ranks/node, "
                          f"cpus from {(threads.get('cpus') or {}).get('source')})")
         if binding.get('applied'):
-            text = (f"each rank bound to its own {binding['cores_per_rank']} cores "
-                    f"({binding['cpus_per_rank']} CPUs)")
+            if binding.get('bound_to') == 'node':
+                text = (f"each rank's threads pinned one per core of its node "
+                        f"({binding['note']})")
+            else:
+                text = (f"each rank bound to its own {binding['cores_per_rank']} cores "
+                        f"({binding['cpus_per_rank']} CPUs)")
             if binding.get('args'):
                 text += f" by {' '.join(binding['args'])}"
             omp = {**{k: v['value'] for k, v in binding['kept'].items()}, **binding['set']}
@@ -488,14 +494,27 @@ class OpenMpiExec(LocalMpiExec):
                     '--report-bindings')
     BIND_ENV = re.compile(r'(OMPI|PRTE)_MCA_(hwloc_\w*binding_policy|rmaps_\w*mapping_policy)\Z')
 
-    def bind_args(self, cores, cpus):
+    def bind_args(self, record):
         """``--map-by ppr:<ranks per node>:node:PE=<cores>`` and ``--bind-to
-        core``: each rank on its own ``cores`` cores, the ranks per node the
-        thread counts assumed. This mapping replaces ``-npernode`` and
+        core``: each rank on its own cores, the ranks per node the thread
+        counts assumed. This mapping replaces ``-npernode`` and
         ``--oversubscribe`` (Open MPI 5 refuses a second mapping directive),
-        keeping oversubscription as a qualifier.
+        keeping oversubscription as a qualifier. PRRTE binds no rank across
+        CPU packages, so a rank needing more cores than one package has is
+        left unbound (``--bind-to none``) on its node's CPUs, its threads
+        pinned one per core by ``OMP_PLACES``/``OMP_PROC_BIND``.
         """
+        from ..util.placement import node_cores_per_package
+        cores = record['cores_per_rank']
         per_node = self.ppn or (self.threads or {}).get('ranks_per_node') or 1
+        package = node_cores_per_package()
+        if package and cores > package:
+            note = (f"{cores} cores span more than one {package}-core package, which "
+                    "Open MPI does not bind: --bind-to none")
+            if per_node > 1:
+                note += f"; the node's {per_node} ranks share its cores"
+            record.update(bound_to='node', cores_per_package=package, note=note)
+            return [f'--map-by ppr:{per_node}:node:OVERSUBSCRIBE', '--bind-to none'], {}
         return [f'--map-by ppr:{per_node}:node:PE={cores}:OVERSUBSCRIBE',
                 '--bind-to core'], {}
 
@@ -655,9 +674,9 @@ class MpichExec(LocalMpiExec):
     BIND_OPTIONS = ('-bind-to', '--bind-to', '-binding', '--binding', '-map-by', '--map-by')
     BIND_ENV = re.compile(r'HYDRA_(BINDING|MAPPING)\Z')
 
-    def bind_args(self, cores, cpus):
+    def bind_args(self, record):
         """Hydra's ``-bind-to core:<cores>``; ``-map-by`` follows it."""
-        return [f'-bind-to core:{cores}'], {}
+        return [f"-bind-to core:{record['cores_per_rank']}"], {}
 
     def mpicmd(self) -> str:
         """Build MPICH command"""
@@ -724,10 +743,10 @@ class IntelMpiExec(MpichExec):
     BIND_OPTIONS = MpichExec.BIND_OPTIONS
     BIND_ENV = re.compile(r'I_MPI_PIN\w*\Z')
 
-    def bind_args(self, cores, cpus):
+    def bind_args(self, record):
         """Intel MPI pins by ``I_MPI_PIN_DOMAIN=<cpus>:compact``: each rank a
-        domain of ``cpus`` logical processors, i.e. ``cores`` whole cores."""
-        return [], {'I_MPI_PIN_DOMAIN': f'{cpus}:compact'}
+        domain of ``cpus_per_rank`` logical processors, its whole cores."""
+        return [], {'I_MPI_PIN_DOMAIN': f"{record['cpus_per_rank']}:compact"}
 
 
 class CrayMpichExec(LocalMpiExec):
@@ -740,11 +759,11 @@ class CrayMpichExec(LocalMpiExec):
     BIND_OPTIONS = ('--cpu-bind', '--depth', '-d')
     BIND_ENV = re.compile(r'PALS_(CPU_BIND|DEPTH)\Z')
 
-    def bind_args(self, cores, cpus):
+    def bind_args(self, record):
         """PALS ``--depth=<cores> --cpu-bind depth``: each rank ``cores``
         consecutive CPU ids, one hardware thread per core where the site
         numbers hyperthread siblings after the cores (HPE Cray EX, ALCF)."""
-        return [f'--depth={cores}', '--cpu-bind depth'], {}
+        return [f"--depth={record['cores_per_rank']}", '--cpu-bind depth'], {}
 
     def mpicmd(self) -> str:
         """Build Cray MPICH command"""

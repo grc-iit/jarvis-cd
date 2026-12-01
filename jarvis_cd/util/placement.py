@@ -229,6 +229,12 @@ def node_threads_per_core(root: str = "/sys/devices/system/cpu") -> Dict[str, An
     return {"value": int(topology["threads_per_core"]), "source": "sysfs"}
 
 
+def node_cores_per_package(root: str = "/sys/devices/system/cpu") -> Optional[int]:
+    """Physical cores per CPU package (socket) on this node (None when unknown)."""
+    topology = cpu_topology(root)
+    return int(topology["cores_per_socket"]) if topology else None
+
+
 def resolve_ppn(
     nprocs: Optional[int],
     ppn: Optional[int],

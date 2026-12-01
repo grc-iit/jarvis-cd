@@ -1405,7 +1405,7 @@ So inside an allocation, when a rank gets more than one core
 
 | Launcher | Binding |
 |----------|---------|
-| Open MPI | `--map-by ppr:<ranks per node>:node:PE=<cores>:OVERSUBSCRIBE --bind-to core` (replaces `-npernode` and `--oversubscribe`, which Open MPI 5 would reject as a second mapping) |
+| Open MPI | `--map-by ppr:<ranks per node>:node:PE=<cores>:OVERSUBSCRIBE --bind-to core` (replaces `-npernode` and `--oversubscribe`, which Open MPI 5 would reject as a second mapping). PRRTE binds no rank across CPU packages, so a rank needing more cores than one package has (e.g. one rank on a 2 × 10-core node) gets `--map-by ppr:<ranks per node>:node:OVERSUBSCRIBE --bind-to none` and keeps its node's CPUs, its threads pinned one per core by the OpenMP variables below (`bound_to: node` in the record) |
 | MPICH (Hydra) | `-bind-to core:<cores>` (`-map-by` follows it) |
 | Intel MPI | `I_MPI_PIN_DOMAIN=<cores × threads per core>:compact` in the rank env (`-genv`) |
 | Cray MPICH (PALS) | `--depth=<cores> --cpu-bind depth` (one CPU id per core where hyperthread siblings are numbered after the cores) |
@@ -1431,18 +1431,21 @@ Nothing is added when:
 - `JARVIS_MPI_THREADS=off`.
 
 A bound launch adds the binding to its `jarvis:` stderr line, e.g.
-`jarvis: OMP_NUM_THREADS=20 ... per rank (1 ranks/node, cpus from
-SLURM_JOB_CPUS_PER_NODE); each rank bound to its own 20 cores (40 CPUs) by
---map-by ppr:1:node:PE=20:OVERSUBSCRIBE --bind-to core, OMP_PROC_BIND=spread
-OMP_PLACES=cores` (or `rank binding kept: <setting> (from <source>)`), and
+`jarvis: OMP_NUM_THREADS=8 ... per rank (2 ranks/node, cpus from
+SLURM_JOB_CPUS_PER_NODE); each rank bound to its own 8 cores (16 CPUs) by
+--map-by ppr:2:node:PE=8:OVERSUBSCRIBE --bind-to core, OMP_PROC_BIND=spread
+OMP_PLACES=cores` (`each rank's threads pinned one per core of its node
+(...)` when the rank is wider than a package, or `rank binding kept:
+<setting> (from <source>)`), and
 records it as `binding` (`jarvis.launch-binding.v1`) in `launch.json` (and
 inside `placement`):
 
 ```json
 {"schema_version": "jarvis.launch-binding.v1", "launcher": "openmpi",
- "applied": true, "cores_per_rank": 20, "cpus_per_rank": 40,
+ "applied": true, "cores_per_rank": 8, "cpus_per_rank": 16,
  "set": {"OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"}, "kept": {},
- "args": ["--map-by ppr:1:node:PE=20:OVERSUBSCRIBE", "--bind-to core"],
+ "bound_to": "cores",
+ "args": ["--map-by ppr:2:node:PE=8:OVERSUBSCRIBE", "--bind-to core"],
  "override": "..."}
 ```
 
