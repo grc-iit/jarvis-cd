@@ -6346,9 +6346,9 @@ class Pipeline:
                             missing_required.append(name)
 
                     if missing_required:
-                        raise ValueError(
-                            f"Missing required configuration parameters for {package_spec}: {', '.join(missing_required)}"
-                        )
+                        from jarvis_cd.core.issues import RequiredConfigMissing
+
+                        raise RequiredConfigMissing(package_spec, missing_required)
 
         except Exception as e:
             if "Missing required configuration parameters" in str(e):

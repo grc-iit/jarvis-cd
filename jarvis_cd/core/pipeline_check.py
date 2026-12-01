@@ -17,6 +17,7 @@ Problems are ``jarvis.issue.v1`` documents; ``errors`` refuse the pipeline
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from jarvis_cd.core.issues import JarvisIssueError, make_jarvis_issue
@@ -218,6 +219,33 @@ def check_pipeline(ppl: Any) -> Dict[str, Any]:
             pass
 
 
+def _dependency_missing(
+    pkg_id: str, pkg_def: Dict[str, Any], field: str, exc: ImportError
+) -> Dict[str, Any]:
+    """Refuse a package hook that cannot import what it needs.
+
+    The check runs in the same Python as ``ppl start``, so a module missing
+    here is missing at START too: it is an error, never a warning.
+    """
+    module = getattr(exc, "name", None) or str(exc)
+    return make_jarvis_issue(
+        kind="package_dependency_missing",
+        subject=pkg_id,
+        message=(
+            f"{pkg_id}: needs the Python module {module!r}, which this JARVIS "
+            f"({sys.executable}) cannot import: {str(exc)[:300]}. Declare it in the "
+            "repository's pyproject.toml [project].dependencies and install it "
+            "into this JARVIS."
+        ),
+        identity={
+            "module": module,
+            "python": sys.executable,
+            "pkg_type": pkg_def.get("pkg_type"),
+        },
+        field=field,
+    )
+
+
 def _check_pipeline(ppl: Any) -> Dict[str, Any]:
     from jarvis_cd.core.pkg import Service
 
@@ -262,6 +290,8 @@ def _check_pipeline(ppl: Any) -> Dict[str, Any]:
         contract = None
         try:
             contract = instance.deployment_contract()
+        except ImportError as exc:
+            errors.append(_dependency_missing(pkg_id, pkg_def, field, exc))
         except Exception as exc:
             warnings.append(
                 make_jarvis_issue(
@@ -360,6 +390,8 @@ def _check_pipeline(ppl: Any) -> Dict[str, Any]:
                     field=field,
                 )
             )
+        except ImportError as exc:
+            errors.append(_dependency_missing(pkg_id, pkg_def, field, exc))
         except Exception as exc:  # a broken hook must not break the check
             warnings.append(
                 make_jarvis_issue(

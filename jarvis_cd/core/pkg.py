@@ -843,8 +843,16 @@ class Pkg:
         ``jarvis ppl check`` (and so every plan and submit) calls it on the
         submitting host with the pipeline's values over the menu defaults. Raise
         ``ValueError`` naming what is wrong; it becomes a ``configuration_invalid``
-        check error. It must not touch the file system or read the host: the
-        package runs elsewhere. The default accepts everything.
+        check error, with the message as written, before any job is spent (and,
+        through a relay, before a person is asked to approve the run). It must
+        not write anything or depend on the host it runs on (the package runs
+        elsewhere), but it may read a file its configuration names, such as an
+        input deck on the site's shared file system, to check values against it;
+        a file the submitting host cannot read is left to START. The default
+        accepts everything. An ``ImportError``
+        raised here (or by ``deployment_contract``) becomes a
+        ``package_dependency_missing`` error: the check runs in the Python START
+        uses, so a module missing now is missing at START.
         """
 
     def describe_deployment(self) -> Optional[Dict[str, Any]]:

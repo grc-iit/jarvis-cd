@@ -87,3 +87,28 @@ class JarvisIssueError(RuntimeError):
         }
         document.update(self.document)
         return document
+
+
+class RequiredConfigMissing(JarvisIssueError, ValueError):
+    """A package parameter declared ``required`` has no value: exit 5, typed.
+
+    It is a ``ValueError`` too, as the load always raised, so callers that
+    catch that still do; the CLI prints it as a ``jarvis.refusal.v1`` with one
+    ``configuration_required_missing`` issue whose ``details.missing`` lists the
+    parameters (and ``field`` names it when there is one).
+    """
+
+    def __init__(self, package_spec: str, missing: Sequence[str]):
+        message = (
+            f"Missing required configuration parameters for {package_spec}: "
+            f"{', '.join(missing)}"
+        )
+        issue = make_jarvis_issue(
+            kind="configuration_required_missing",
+            subject=package_spec,
+            message=message,
+            identity={"pkg_type": package_spec, "missing": sorted(missing)},
+            field=missing[0] if len(missing) == 1 else None,
+            details={"pkg_type": package_spec, "missing": list(missing)},
+        )
+        super().__init__([issue])

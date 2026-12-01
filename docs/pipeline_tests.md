@@ -440,7 +440,13 @@ For each Spack package, JARVIS first looks for a copy the site already has
    [Package Spack repos](#package-spack-repos-install_repos)).
 2. Resolves the spec with `spack spec --json <install_query> <recorded
    constraints>`. Every node is marked installed or upstream (its hash is in
-   `spack find`), external (Spack's `external` field) or missing. Every
+   `spack find`), external (Spack's `external` field) or missing. Only the
+   nodes Spack needs count, the way Spack itself treats an install: every
+   dependency of a node it must build, and only the link and run
+   dependencies of a node already installed, upstream or external. Spack
+   keeps no build-only dependency of a spec it already has (a reused upstream
+   `mesa` has no `py-mako`), so such a node is neither missing nor in the
+   node counts, the install ask or the build estimate. Every
    virtual edge of the DAG is recorded in the entry's `providers` list, as
    `{virtual, name, version, hash, status}`: which `fftw-api`, `blas`, `mpi`
    and so on Spack picked, before anything is built. A caller that disagrees
@@ -471,7 +477,9 @@ For each Spack package, JARVIS first looks for a copy the site already has
 4. Reuses everything already present. Only in install mode, and only for
    what is missing, it builds through the pipeline's Spack environment (see
    [Per-pipeline Spack environment](#per-pipeline-spack-environment)). It
-   then re-resolves to verify the nodes are installed.
+   then verifies the DAG it built, each package's root in the environment's
+   `spack.lock`, against `spack find` (without an environment it re-resolves
+   the spec).
 5. Writes `install-record.json` (`jarvis.install-record.v1`): the resolved
    spec, root hash and `lock_hash`, node counts by status, what was built,
    the MPI with its source, version and prefix, the provider of every virtual

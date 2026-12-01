@@ -416,5 +416,56 @@ class TestInstallAll(unittest.TestCase):
         self.assertEqual(report['installers']['spack']['status'], 'satisfied')
 
 
+def _node(name, letter, *edges):
+    """A ``spack spec --json`` node; ``edges`` are ``(letter, deptypes)``."""
+    return {'name': name, 'version': '1', 'hash': letter * 32, 'parameters': {},
+            'dependencies': [{'name': dep, 'hash': dep * 32,
+                              'parameters': {'deptypes': list(types), 'virtuals': []}}
+                             for dep, types in edges]}
+
+
+class TestNeededNodes(unittest.TestCase):
+    """Only the nodes Spack needs count: build-only deps of a spec Spack
+    already has are not missing (Spack keeps none for installed specs)."""
+
+    def test_build_only_dep_of_upstream_node_is_not_missing(self):
+        from jarvis_cd.core.spack_install import parse_spec_nodes
+        nodes = [
+            _node('openems', 'a', ('b', ['build', 'link']), ('c', ['build'])),
+            _node('mesa', 'b', ('d', ['build']), ('e', ['link'])),
+            _node('cmake', 'c'),
+            _node('py-mako', 'd'),
+            _node('zlib', 'e'),
+        ]
+        parsed = parse_spec_nodes(nodes, installed={'b' * 32, 'e' * 32},
+                                  upstream={'b' * 32, 'e' * 32})
+        self.assertEqual([n.name for n in parsed], ['openems', 'mesa', 'cmake', 'zlib'])
+        # openems is built, so its build-only cmake is needed and missing
+        self.assertEqual([n.name for n in parsed if not n.present], ['openems', 'cmake'])
+
+    def test_installed_root_by_hash_is_satisfied(self):
+        from jarvis_cd.core.spack_install import parse_spec_nodes
+        nodes = [
+            _node('openems', 'a', ('b', ['build', 'link']), ('c', ['build'])),
+            _node('mesa', 'b', ('d', ['build'])),
+            _node('cmake', 'c'),
+            _node('py-mako', 'd'),
+        ]
+        parsed = parse_spec_nodes(nodes, installed={'a' * 32, 'b' * 32})
+        self.assertEqual([n.name for n in parsed], ['openems', 'mesa'])
+        self.assertTrue(all(n.present for n in parsed))
+
+    def test_lock_root_selects_its_own_dag(self):
+        from jarvis_cd.core.spack_install import parse_spec_nodes
+        nodes = [
+            _node('ior', 'a', ('c', ['link'])),
+            _node('fio', 'b', ('d', ['build'])),
+            _node('mpi', 'c'),
+            _node('cmake', 'd'),
+        ]
+        parsed = parse_spec_nodes(nodes, installed={'c' * 32}, roots=['a' * 32])
+        self.assertEqual([n.name for n in parsed], ['ior', 'mpi'])
+
+
 if __name__ == '__main__':
     unittest.main()
