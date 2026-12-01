@@ -333,11 +333,14 @@ class EnvironmentManager:
         )
 
         scope_args = [token for scope in config_scopes for token in ('-C', str(scope))]
+        archived = self._archived_repo_scopes(spack_specs, scope_args)
         # `load --sh` prints the shell code, so no shell integration is needed;
         # the assignment keeps a failed load from being eval'ed as success
         load_cmds = ' && '.join(
             '_jarvis_load="$(' + spack_command(
-                [*scope_args, 'load', '--sh', *shlex.split(spec)]
+                [*scope_args,
+                 *(['-C', archived[spec.strip()]] if spec.strip() in archived else []),
+                 'load', '--sh', *shlex.split(spec)]
             ) + ')" && eval "$_jarvis_load"'
             for spec in spack_specs
         )
@@ -376,6 +379,56 @@ class EnvironmentManager:
                 filtered_env[key] = value
 
         return filtered_env
+
+    @staticmethod
+    def _archived_repo_scopes(spack_specs: List[str],
+                              scope_args: List[str]) -> Dict[str, str]:
+        """``{"/<hash>": scope}`` for installs whose recipe repo this Spack lacks.
+
+        Loading an install needs its package recipe. One built from a repo
+        that this Spack (with the pipeline's ``-C`` scopes) does not configure,
+        such as another pipeline's ``install_repos``, fails with ``Unknown
+        namespace``. Spack archives that repo in the install's prefix, so the
+        load names it through :func:`site_copies.spack_load_scope`, the same
+        scope the site method loads with. Only exact ``/<hash>`` specs are
+        looked at; a spec that needs nothing extra is left out.
+        """
+        import re
+        import shlex
+
+        from jarvis_cd.core.site_copies import parse_repo_list, spack_load_scope
+        from jarvis_cd.core.spack_install import (
+            spack_command,
+            spack_subprocess_environment,
+        )
+        from jarvis_cd.util import stall as _stall
+
+        exact = [spec.strip() for spec in spack_specs
+                 if re.fullmatch(r'/[a-z0-9]+', spec.strip())]
+        if not exact:
+            return {}
+
+        def spack(args: List[str]) -> Optional[str]:
+            completed = _stall.run(['bash', '-c', spack_command([*scope_args, *args])],
+                                   env=spack_subprocess_environment(),
+                                   what='spack ' + ' '.join(args[:1]))
+            return completed.stdout if completed.returncode == 0 else None
+
+        listed = spack(['repo', 'list'])
+        if listed is None:
+            return {}
+        registered = parse_repo_list(listed)
+        scopes: Dict[str, str] = {}
+        for spec in exact:
+            located = spack(['location', '-i', spec])
+            lines = (located or '').strip().splitlines()
+            scope = spack_load_scope(lines[-1].strip() if lines else None, spec[1:],
+                                     registered)
+            if scope:
+                scopes[spec] = scope
+                print(f"spack load: {spec} through the recipe repos archived in its "
+                      f"install ({shlex.quote(scope)})")
+        return scopes
 
     def _parse_env_args(self, env_args: List[str]) -> Dict[str, str]:
         """
