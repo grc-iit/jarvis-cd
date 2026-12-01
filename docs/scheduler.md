@@ -1394,6 +1394,64 @@ in `provenance/launch-NNN/launch.json` (and inside `placement`):
 `kept` names each variable left as found and `from` (`rank_env` or
 `environment`).
 
+## Rank CPU binding
+
+Thread counts alone leave placement to the launcher's default, and Open MPI
+5 binds a rank to one core when `np <= 2` and to one package when `np > 2`:
+20 OpenMP threads of a 2-node, 1-rank-per-node job then share one core.
+So inside an allocation, when a rank gets more than one core
+(`threads_per_rank > 1` above), every MPI exec binds each rank to its own
+`threads_per_rank` whole cores, in its launcher's terms:
+
+| Launcher | Binding |
+|----------|---------|
+| Open MPI | `--map-by ppr:<ranks per node>:node:PE=<cores>:OVERSUBSCRIBE --bind-to core` (replaces `-npernode` and `--oversubscribe`, which Open MPI 5 would reject as a second mapping). PRRTE binds no rank across CPU packages, so a rank needing more cores than one package has (e.g. one rank on a 2 × 10-core node) gets `--map-by ppr:<ranks per node>:node:OVERSUBSCRIBE --bind-to none` and keeps its node's CPUs, its threads pinned one per core by the OpenMP variables below (`bound_to: node` in the record) |
+| MPICH (Hydra) | `-bind-to core:<cores>` (`-map-by` follows it) |
+| Intel MPI | `I_MPI_PIN_DOMAIN=<cores × threads per core>:compact` in the rank env (`-genv`) |
+| Cray MPICH (PALS) | `--depth=<cores> --cpu-bind depth` (one CPU id per core where hyperthread siblings are numbered after the cores) |
+
+A bound rank's threads go one per core: `OMP_PROC_BIND=spread` and
+`OMP_PLACES=cores` in the rank env, unless the rank env or the environment
+has them (kept, as for the thread counts). JARVIS starts no ranks through
+`srun`; the agent Open MPI's daemons start through `srun` asks for the
+job's whole node (`--whole`) and no step binding, so the daemon can bind its
+ranks to any of the node's cores.
+
+Nothing is added when:
+
+- a rank gets one core (or the CPUs were not read): today's placement;
+- the pipeline binds already: a binding option in `mpi_cmd` (Open MPI
+  `--bind-to`/`--map-by`/`--rankfile`/`--cpu-set`/`--cpus-per-rank`, Hydra
+  `-bind-to`/`-map-by`/`-binding`, PALS `--cpu-bind`/`--depth`) or a binding
+  variable in the rank env or the launcher's environment
+  (`OMPI_MCA_`/`PRTE_MCA_` binding or mapping policy, `HYDRA_BINDING`,
+  `HYDRA_MAPPING`, `I_MPI_PIN*`, `PALS_CPU_BIND`, `PALS_DEPTH`): recorded as
+  `kept`;
+- `JARVIS_MPI_BIND=off` is in the environment or the package's env;
+- `JARVIS_MPI_THREADS=off`.
+
+A bound launch adds the binding to its `jarvis:` stderr line, e.g.
+`jarvis: OMP_NUM_THREADS=8 ... per rank (2 ranks/node, cpus from
+SLURM_JOB_CPUS_PER_NODE); each rank bound to its own 8 cores (16 CPUs) by
+--map-by ppr:2:node:PE=8:OVERSUBSCRIBE --bind-to core, OMP_PROC_BIND=spread
+OMP_PLACES=cores` (`each rank's threads pinned one per core of its node
+(...)` when the rank is wider than a package, or `rank binding kept:
+<setting> (from <source>)`), and
+records it as `binding` (`jarvis.launch-binding.v1`) in `launch.json` (and
+inside `placement`):
+
+```json
+{"schema_version": "jarvis.launch-binding.v1", "launcher": "openmpi",
+ "applied": true, "cores_per_rank": 8, "cpus_per_rank": 16,
+ "set": {"OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"}, "kept": {},
+ "bound_to": "cores",
+ "args": ["--map-by ppr:2:node:PE=8:OVERSUBSCRIBE", "--bind-to core"],
+ "override": "..."}
+```
+
+Unbound, `applied` is false with the `reason` (and `kept` with `setting`
+and `from` when the pipeline's binding was kept).
+
 ## Execution cleanup and pipeline destruction
 
 Scheduler execution roots are never removed by age, count, or "keep latest"

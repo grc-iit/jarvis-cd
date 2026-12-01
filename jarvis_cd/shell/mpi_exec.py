@@ -89,8 +89,11 @@ class LocalMpiExec(LocalExec):
         self.launch_json = None
         self.placement = self._resolve_placement()
         self.threads = self._apply_rank_threads()
+        self.binding = self._apply_rank_binding()
         if isinstance(self.placement, dict) and self.threads is not None:
             self.placement['threads'] = self.threads
+            self.placement['binding'] = self.binding
+        self._report_rank_layout()
 
         from ..core.provenance import capture_launch
         capture_launch(self, cwd=getattr(exec_info, 'cwd', None))
@@ -131,6 +134,7 @@ class LocalMpiExec(LocalExec):
             'site_facts': self.site_facts,
             'placement': self.placement,
             'threads': getattr(self, 'threads', None),
+            'binding': getattr(self, 'binding', None),
             'launch_json': self.launch_json,
         }
 
@@ -142,7 +146,6 @@ class LocalMpiExec(LocalExec):
         ``jarvis_cd.util.placement.rank_threads``.
         """
         import os
-        import sys
         from ..util.placement import rank_threads
 
         rank_env = dict(self.mpi_env or {})
@@ -151,12 +154,91 @@ class LocalMpiExec(LocalExec):
         if record is None:
             return None
         self.mpi_env = rank_env
-        if record.get('set'):
-            values = ' '.join(f"{k}={v}" for k, v in record['set'].items())
-            print(f"jarvis: {values} per rank ({record['ranks_per_node']} ranks/node, "
-                  f"cpus from {(record.get('cpus') or {}).get('source')})",
-                  file=sys.stderr)
         return record
+
+    #: launcher options and environment names that already set a binding,
+    #: which JARVIS then keeps (see ``_binding_preset``)
+    BIND_OPTIONS: tuple = ()
+    BIND_ENV = re.compile(r'(?!)')
+
+    def bind_args(self, record):
+        """``(options, rank env)`` binding each rank to ``record['cores_per_rank']``
+        whole cores (``cpus_per_rank`` hardware threads).
+
+        Launchers JARVIS can bind override this; one that cannot bind the
+        rank to its cores sets ``record['bound_to']`` and ``record['note']``.
+        """
+        return [], {}
+
+    def _binding_preset(self):
+        """The binding the pipeline's mpi_cmd, the rank env or the environment sets."""
+        import os
+        for token in (self.mpi_cmd or '').split()[1:]:
+            name = token.split('=', 1)[0]
+            if name in self.BIND_OPTIONS:
+                return {'setting': name, 'from': 'mpi_cmd'}
+        for source, env in (('rank_env', self.mpi_env or {}), ('environment', os.environ)):
+            for name, value in env.items():
+                if self.BIND_ENV.match(str(name)) and str(value).strip():
+                    return {'setting': f'{name}={value}', 'from': source}
+        return None
+
+    def _apply_rank_binding(self):
+        """Bind each rank to its own cores; see ``jarvis_cd.util.placement.rank_binding``."""
+        import os
+        from ..util.placement import rank_binding
+
+        if self.threads is None:
+            return None
+        rank_env = dict(self.mpi_env or {})
+        binds = type(self).bind_args is not LocalMpiExec.bind_args
+        record = rank_binding(self.threads, rank_env, os.environ,
+                              self.network_flavour if binds else None,
+                              self._binding_preset())
+        if record is None or not record.get('applied'):
+            return record
+        record['bound_to'] = 'cores'
+        args, env = self.bind_args(record)
+        for name, value in env.items():
+            if rank_env.get(name) in (None, ''):
+                rank_env[name] = value
+                record['set'][name] = value
+        record['args'] = list(args)
+        self.mpi_env = rank_env
+        return record
+
+    def _report_rank_layout(self):
+        """One ``jarvis:`` stderr line: the thread counts set and the rank binding."""
+        import sys
+        threads, binding = self.threads or {}, self.binding or {}
+        parts = []
+        if threads.get('set'):
+            values = ' '.join(f"{k}={v}" for k, v in threads['set'].items())
+            parts.append(f"{values} per rank ({threads['ranks_per_node']} ranks/node, "
+                         f"cpus from {(threads.get('cpus') or {}).get('source')})")
+        if binding.get('applied'):
+            if binding.get('bound_to') == 'node':
+                text = (f"each rank's threads pinned one per core of its node "
+                        f"({binding['note']})")
+            else:
+                text = (f"each rank bound to its own {binding['cores_per_rank']} cores "
+                        f"({binding['cpus_per_rank']} CPUs)")
+            if binding.get('args'):
+                text += f" by {' '.join(binding['args'])}"
+            omp = {**{k: v['value'] for k, v in binding['kept'].items()}, **binding['set']}
+            if omp:
+                text += ', ' + ' '.join(f"{k}={v}" for k, v in omp.items())
+            parts.append(text)
+        elif binding.get('kept'):
+            kept = binding['kept']
+            parts.append(f"rank binding kept: {kept['setting']} (from {kept['from']})")
+        if parts:
+            print('jarvis: ' + '; '.join(parts), file=sys.stderr)
+
+    def _bound(self):
+        """The binding options for the command line ([] when ranks are not bound)."""
+        binding = getattr(self, 'binding', None) or {}
+        return list(binding.get('args') or []) if binding.get('applied') else []
 
     def _resolve_placement(self):
         """Check ranks per node against the allocation; see ``jarvis_cd.util.placement``.
@@ -407,10 +489,41 @@ class OpenMpiExec(LocalMpiExec):
 
     network_flavour = 'openmpi'
 
+    BIND_OPTIONS = ('--bind-to', '-bind-to', '--map-by', '-map-by', '--rankfile', '-rf',
+                    '--cpu-set', '--cpu-list', '--cpus-per-rank', '--cpus-per-proc',
+                    '--report-bindings')
+    BIND_ENV = re.compile(r'(OMPI|PRTE)_MCA_(hwloc_\w*binding_policy|rmaps_\w*mapping_policy)\Z')
+
+    def bind_args(self, record):
+        """``--map-by ppr:<ranks per node>:node:PE=<cores>`` and ``--bind-to
+        core``: each rank on its own cores, the ranks per node the thread
+        counts assumed. This mapping replaces ``-npernode`` and
+        ``--oversubscribe`` (Open MPI 5 refuses a second mapping directive),
+        keeping oversubscription as a qualifier. PRRTE binds no rank across
+        CPU packages, so a rank needing more cores than one package has is
+        left unbound (``--bind-to none``) on its node's CPUs, its threads
+        pinned one per core by ``OMP_PLACES``/``OMP_PROC_BIND``.
+        """
+        from ..util.placement import node_cores_per_package
+        cores = record['cores_per_rank']
+        per_node = self.ppn or (self.threads or {}).get('ranks_per_node') or 1
+        package = node_cores_per_package()
+        if package and cores > package:
+            note = (f"{cores} cores span more than one {package}-core package, which "
+                    "Open MPI does not bind: --bind-to none")
+            if per_node > 1:
+                note += f"; the node's {per_node} ranks share its cores"
+            record.update(bound_to='node', cores_per_package=package, note=note)
+            return [f'--map-by ppr:{per_node}:node:OVERSUBSCRIBE', '--bind-to none'], {}
+        return [f'--map-by ppr:{per_node}:node:PE={cores}:OVERSUBSCRIBE',
+                '--bind-to core'], {}
+
     def mpicmd(self) -> str:
         """Build OpenMPI command"""
         params = self.mpi_cmd.split() if self.mpi_cmd else ['mpiexec']
-        params.append('--oversubscribe')
+        bound = self._bound()
+        if not bound:
+            params.append('--oversubscribe')
         params.append('--allow-run-as-root')  # For docker
         # Forward the pipeline-level ssh_cmd to OpenMPI's rsh agent
         # so prted spawns remote daemons via the wrapped ssh. With none,
@@ -438,7 +551,9 @@ class OpenMpiExec(LocalMpiExec):
             params.append(f'--mca plm_rsh_args "-p {self.ssh_port}"')
 
 
-        if self.ppn is not None:
+        if bound:
+            params.extend(bound)
+        elif self.ppn is not None:
             params.append(f'-npernode {self.ppn}')
 
         if len(self.hostfile):
@@ -556,6 +671,13 @@ class MpichExec(LocalMpiExec):
 
     network_flavour = 'mpich'
 
+    BIND_OPTIONS = ('-bind-to', '--bind-to', '-binding', '--binding', '-map-by', '--map-by')
+    BIND_ENV = re.compile(r'HYDRA_(BINDING|MAPPING)\Z')
+
+    def bind_args(self, record):
+        """Hydra's ``-bind-to core:<cores>``; ``-map-by`` follows it."""
+        return [f"-bind-to core:{record['cores_per_rank']}"], {}
+
     def mpicmd(self) -> str:
         """Build MPICH command"""
         params = self.mpi_cmd.split() if self.mpi_cmd else ['mpiexec']
@@ -575,6 +697,7 @@ class MpichExec(LocalMpiExec):
 
         if self.ppn is not None:
             params.append(f'-ppn {self.ppn}')
+        params.extend(self._bound())
 
         if len(self.hostfile):
             if self.hostfile.path is None:
@@ -617,6 +740,14 @@ class IntelMpiExec(MpichExec):
     """
     network_flavour = 'intel'
 
+    BIND_OPTIONS = MpichExec.BIND_OPTIONS
+    BIND_ENV = re.compile(r'I_MPI_PIN\w*\Z')
+
+    def bind_args(self, record):
+        """Intel MPI pins by ``I_MPI_PIN_DOMAIN=<cpus>:compact``: each rank a
+        domain of ``cpus_per_rank`` logical processors, its whole cores."""
+        return [], {'I_MPI_PIN_DOMAIN': f"{record['cpus_per_rank']}:compact"}
+
 
 class CrayMpichExec(LocalMpiExec):
     """
@@ -625,12 +756,22 @@ class CrayMpichExec(LocalMpiExec):
 
     network_flavour = 'cray'
 
+    BIND_OPTIONS = ('--cpu-bind', '--depth', '-d')
+    BIND_ENV = re.compile(r'PALS_(CPU_BIND|DEPTH)\Z')
+
+    def bind_args(self, record):
+        """PALS ``--depth=<cores> --cpu-bind depth``: each rank ``cores``
+        consecutive CPU ids, one hardware thread per core where the site
+        numbers hyperthread siblings after the cores (HPE Cray EX, ALCF)."""
+        return [f"--depth={record['cores_per_rank']}", '--cpu-bind depth'], {}
+
     def mpicmd(self) -> str:
         """Build Cray MPICH command"""
         params = self.mpi_cmd.split() if self.mpi_cmd else ['mpiexec']
 
         if self.ppn is not None:
             params.append(f'--ppn {self.ppn}')
+        params.extend(self._bound())
 
         if len(self.hostfile):
             if (self.hostfile.hosts[0] == 'localhost' and
