@@ -88,5 +88,62 @@ class TestRouteService(unittest.TestCase):
         self.assertTrue(issubclass(RouteService, RouteApp))
 
 
+class TestDeclaredStop(unittest.TestCase):
+    """jarvis execution stop falls back to cancel when no package declares a stop."""
+
+    def test_base_no_op_stop_does_not_count(self):
+        from jarvis_cd.core.pipeline import _class_declares_stop
+        from jarvis_cd.core.pkg import Application, Library
+
+        class Plain(Application):
+            pass
+
+        class Lib(Library):
+            pass
+
+        self.assertFalse(_class_declares_stop(Plain))
+        self.assertFalse(_class_declares_stop(Lib))
+
+    def test_own_stop_counts(self):
+        from jarvis_cd.core.pipeline import _class_declares_stop
+        from jarvis_cd.core.pkg import Application
+
+        class Stoppable(Application):
+            def stop(self):
+                pass
+
+        class Child(Stoppable):
+            pass
+
+        self.assertTrue(_class_declares_stop(Stoppable))
+        self.assertTrue(_class_declares_stop(Child))
+
+    def test_route_app_asks_its_delegate(self):
+        from types import SimpleNamespace
+
+        from jarvis_cd.core.pipeline import _class_declares_stop
+        from jarvis_cd.core.pkg import Application
+        from jarvis_cd.core.route_pkg import RouteApp
+
+        class Routed(RouteApp):
+            pass
+
+        class RoutedDefault(Application):
+            pass
+
+        class RoutedContainer(Application):
+            def stop(self):
+                pass
+
+        delegates = SimpleNamespace(
+            RoutedDefault=RoutedDefault, RoutedContainer=RoutedContainer
+        )
+        with patch('importlib.import_module', return_value=delegates):
+            self.assertFalse(_class_declares_stop(Routed, 'default'))
+            self.assertTrue(_class_declares_stop(Routed, 'container'))
+        with patch('importlib.import_module', side_effect=ImportError('none')):
+            self.assertTrue(_class_declares_stop(Routed, 'default'))
+
+
 if __name__ == '__main__':
     unittest.main()
