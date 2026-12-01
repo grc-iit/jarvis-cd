@@ -129,17 +129,19 @@ terminal record is returned unchanged. In Python they are
 | Command | Scheduler action | Final state |
 |---------|------------------|-------------|
 | `execution cancel` | PSI/J `executor.cancel(job)` (Slurm: `scancel -Q <job>`) | `canceled`, unless the job had already reached another terminal state |
-| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, then reaps the pipeline | `completed` after a clean stop, `failed` if `ppl stop` failed; a pending job stops as soon as it starts |
+| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, then reaps the pipeline | `completed` after a clean stop, `failed` if `ppl stop` failed; a job that has not started, or whose pipeline has no package declaring its own `stop()`, is cancelled instead (`canceled`) |
 
 These commands record their work in the execution's `metadata`:
 
 - `cancel_request` / `stop_request` (`jarvis.execution.control.v1`): `action`,
-  `status` (`requested`, `accepted`, `job_ended`, `failed`; records written
-  before PSI/J may also hold `fallback_cancel`), `provider`, `native_id`,
+  `status` (`requested`, `accepted`, `job_ended`, `failed`, or for a stop
+  `fallback_cancel` with its `reason`), `provider`, `native_id`,
   `cluster` (always `null` for PSI/J submissions), `recorded_cluster` (the
   record's cluster, which may come from `SLURM_CLUSTER_NAME`), the exact
   `command` (for stop, `["jarvis-stop-request", <path>]`) and the
-  scheduler's `result`. A `failed` request does not affect finalization.
+  scheduler's `result`. A stop also records `declared_stop`, the pipeline
+  packages with a `stop()` of their own (a `RouteApp` asks its
+  `deploy_mode` delegate). A `failed` request does not affect finalization.
 - `termination`: written by the job entry on a stop request or a TERM. It holds `reason`
   (`stop_request`, `cancel_request` or `scheduler` for a time limit or an
   external `scancel`), `signal`, `received_at`, `stopped_at`,

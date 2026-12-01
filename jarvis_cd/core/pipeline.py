@@ -68,6 +68,33 @@ _MAX_EXPLICIT_EXECUTION_CLEANUP = 1024
 _SCHEDULER_MISSING_GRACE_SECONDS = 60.0
 
 
+def _class_declares_stop(pkg_class: type, deploy_mode: str = "default") -> bool:
+    """Whether a package class has a ``stop()`` of its own.
+
+    The JARVIS base classes' ``stop()`` is a no-op, except ``RouteApp``'s,
+    which forwards to the ``deploy_mode`` delegate (``{Class}{Mode}`` in the
+    package's ``{mode}.py``); that delegate decides. A delegate that cannot be
+    imported counts as declaring one, so a graceful stop is never skipped
+    by mistake.
+    """
+    owner = next((cls for cls in pkg_class.__mro__ if "stop" in vars(cls)), None)
+    if owner is None:
+        return False
+    if owner.__module__ != "jarvis_cd.core.route_pkg":
+        return not owner.__module__.startswith("jarvis_cd.")
+    import importlib
+
+    module = f"{pkg_class.__module__.rsplit('.', 1)[0]}.{deploy_mode}"
+    name = pkg_class.__name__ + "".join(p.capitalize() for p in deploy_mode.split("_"))
+    try:
+        delegate = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError):
+        return True
+    if not isinstance(delegate, type) or issubclass(delegate, pkg_class):
+        return True
+    return _class_declares_stop(delegate, deploy_mode)
+
+
 def _absolute_scheduler_log_path(value: object) -> str:
     """Return one lexical absolute path without expanding or resolving links."""
     if not isinstance(value, str) or not value:
@@ -2389,7 +2416,11 @@ class Pipeline:
         Writes the execution's stop-request file. The job's entry
         (:mod:`jarvis_cd.submit.entry`) polls it, runs ``jarvis ppl stop``,
         reaps the pipeline's process tree, and finalizes the record. A job
-        that has not started is canceled instead.
+        that has not started is canceled instead, and so is one whose sealed
+        pipeline has no package declaring its own ``stop()`` (the JARVIS base
+        classes' no-op does not count): ``ppl stop`` would have nothing to ask.
+        ``stop_request.declared_stop`` lists the packages that do, and
+        ``stop_request.reason`` says why a stop fell back to cancel.
         With ``wait_seconds`` the call polls until the record is terminal or
         the time runs out; otherwise it returns at once with ``stop_request``
         metadata and the caller polls ``jarvis execution get``.
@@ -2428,6 +2459,19 @@ class Pipeline:
         if record.state == "submitted":
             request["status"] = "fallback_cancel"
             request["fallback"] = "cancel"
+            request["reason"] = "the job had not started"
+            request["command"] = None
+            store.update(execution_id, metadata={"stop_request": request})
+            return self.cancel_execution(execution_id)
+        try:
+            request["declared_stop"] = self._declared_stop_packages(execution_root)
+        except Exception as exc:
+            # Unreadable: keep the graceful path, which works for any pipeline.
+            request["declared_stop_error"] = str(exc) or type(exc).__name__
+        if request.get("declared_stop") == []:
+            request["status"] = "fallback_cancel"
+            request["fallback"] = "cancel"
+            request["reason"] = "no package in the pipeline declares a stop"
             request["command"] = None
             store.update(execution_id, metadata={"stop_request": request})
             return self.cancel_execution(execution_id)
@@ -5929,7 +5973,26 @@ class Pipeline:
         :return: Package instance
         """
         pkg_type = pkg_def["pkg_type"]
+        pkg_class, class_name = self._package_class(pkg_type)
 
+        # Create instance with pipeline context
+        try:
+            pkg_instance = pkg_class(pipeline=self)
+        except Exception as e:
+            import traceback
+
+            error_details = traceback.format_exc()
+            raise ValueError(
+                f"Failed to instantiate package '{pkg_type}':\n"
+                f"  Class: {class_name}\n"
+                f"  Error during __init__: {e}\n"
+                f"  Traceback:\n{error_details}"
+            )
+
+        return self._bind_package_instance(pkg_instance, pkg_def, pipeline_env)
+
+    def _package_class(self, pkg_type: str) -> tuple[type, str]:
+        """Import a package's class from its registered repository, without instantiating it."""
         # Find package class
         if "." in pkg_type:
             # Full specification like "builtin.ior"
@@ -5990,21 +6053,31 @@ class Pipeline:
 
         if not pkg_class:
             raise ValueError(f"Package class not found: {class_name} in {import_str}")
+        return pkg_class, class_name
 
-        # Create instance with pipeline context
-        try:
-            pkg_instance = pkg_class(pipeline=self)
-        except Exception as e:
-            import traceback
+    def _declared_stop_packages(self, execution_root: Path) -> List[str]:
+        """The packages of an execution's sealed pipeline that declare their own ``stop()``.
 
-            error_details = traceback.format_exc()
-            raise ValueError(
-                f"Failed to instantiate package '{pkg_type}':\n"
-                f"  Class: {class_name}\n"
-                f"  Error during __init__: {e}\n"
-                f"  Traceback:\n{error_details}"
-            )
+        A containerized pipeline stops its containers, so every package counts.
+        """
+        with open(Path(execution_root) / "input" / "pipeline.yaml", "r") as f:
+            config = yaml.safe_load(f) or {}
+        declared = []
+        for pkg_def in config.get("pkgs") or []:
+            pkg_type = str(pkg_def["pkg_type"])
+            if config.get("container_image") or _class_declares_stop(
+                self._package_class(pkg_type)[0],
+                str(pkg_def.get("deploy_mode") or "default"),
+            ):
+                declared.append(pkg_type)
+        return declared
 
+    def _bind_package_instance(
+        self,
+        pkg_instance: Any,
+        pkg_def: Dict[str, Any],
+        pipeline_env: Optional[Dict[str, str]],
+    ):
         # Set basic attributes
         pkg_instance.pkg_type = pkg_def["pkg_type"]
         pkg_instance.pkg_id = pkg_def["pkg_id"]
