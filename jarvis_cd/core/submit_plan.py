@@ -265,10 +265,18 @@ def build_submit_plan(
         exit_code = int(install_outcome.get("exit_code") or 3)
 
     # The snapshot reads the saved pipeline, exactly as submit() does.
-    ppl.save()
-    rendered = ppl._render_submission(
-        execution_id, action=action, install_check=install_check,
-        answers_bytes=answers_bytes)
+    try:
+        ppl.save()
+        rendered = ppl._render_submission(
+            execution_id, action=action, install_check=install_check,
+            answers_bytes=answers_bytes)
+    except Exception as exc:
+        if exit_code != 5:
+            raise
+        # The check refused a pipeline it cannot even render: refuse it, typed.
+        from jarvis_cd.core.issues import JarvisIssueError
+
+        raise JarvisIssueError(issues) from exc
     sched = rendered["scheduler"]
     spec = rendered["scheduler_spec"]
     walltime = getattr(ppl, "_install_walltime_last", None) if action == "install" else None

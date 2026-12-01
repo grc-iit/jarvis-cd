@@ -1269,7 +1269,23 @@ Each parameter in `_configure_menu()` supports these fields:
 - **`required`**: Whether parameter is mandatory. JARVIS checks it against the
   package's complete config (pipeline YAML values over defaults, or the stored
   config plus a `pkg conf` update), and a missing one fails with
-  `Missing required configuration parameters for <pkg>: <names>`.
+  `Missing required configuration parameters for <pkg>: <names>`. Every
+  command exits 5 with it as a typed `configuration_required_missing` issue
+  (`details.missing` lists the names), and `ppl submit +plan` refuses the same
+  way before anything is planned.
+
+### Checking a configuration before any job
+
+`check_config(config)` refuses a configuration the package cannot run.
+`ppl check`, `ppl submit +plan` and every submit call it on the submitting
+host with the pipeline's values over the menu defaults, before a job exists.
+Raise `ValueError` with the reason; it becomes a `configuration_invalid` error
+carrying your message (exit 5). It must not write anything, but it may read a
+file its configuration names, such as an input deck on the site's shared file
+system, to check a value against it (a step count that must match the deck's,
+say). Leave a file the submitting host cannot read to START. Any check that
+can run here belongs here rather than in `start`, so a bad value never costs a
+queued job.
 
 ### Configuration Access
 
