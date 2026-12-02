@@ -2414,8 +2414,13 @@ class Pipeline:
         """Ask a running scheduler job to stop its pipeline gracefully.
 
         Writes the execution's stop-request file. The job's entry
-        (:mod:`jarvis_cd.submit.entry`) polls it, runs ``jarvis ppl stop``,
-        reaps the pipeline's process tree, and finalizes the record. A job
+        (:mod:`jarvis_cd.submit.entry`) polls it and runs ``jarvis ppl stop``,
+        which calls each package's ``stop()``. A ``stop()`` asks the
+        application to end; after a successful ``ppl stop`` the entry waits up
+        to ``scheduler.stop_wait`` seconds for the pipeline to exit on its own,
+        signals its process tree only if it is still running, and finalizes
+        the record (``termination.child_ended`` tells a clean stop from a
+        forced one). A job
         that has not started is canceled instead, and so is one whose sealed
         pipeline has no package declaring its own ``stop()`` (the JARVIS base
         classes' no-op does not count): ``ppl stop`` would have nothing to ask.

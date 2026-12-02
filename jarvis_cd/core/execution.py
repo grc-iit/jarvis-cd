@@ -2413,6 +2413,9 @@ def finalize_execution(
     )
 
 
+_CHILD_ENDED = frozenset({"on_its_own", "after_term", "after_kill"})
+
+
 def record_scheduler_termination(
     execution_root: Path,
     execution_id: str,
@@ -2421,6 +2424,9 @@ def record_scheduler_termination(
     signal_name: Optional[str] = None,
     stop_return_code: Optional[int] = None,
     child_reaped: Optional[bool] = None,
+    child_ended: Optional[str] = None,
+    child_return_code: Optional[int] = None,
+    stop_wait: Optional[int] = None,
 ) -> str:
     """Record a batch-shell TERM in the execution record and return its reason.
 
@@ -2428,10 +2434,17 @@ def record_scheduler_termination(
     execution cancel`` or ``jarvis execution stop`` wrote its request before
     signalling, and ``scheduler`` otherwise (time limit, preemption, a manual
     ``scancel``). The job entry (``jarvis_cd.submit.entry``) only runs
-    ``jarvis ppl stop`` for a stop request.
+    ``jarvis ppl stop`` for a stop request; after a successful one it waits up
+    to ``stop_wait`` seconds for the pipeline child to exit on its own.
+    ``child_ended`` says how the child ended: ``on_its_own`` (no signal from
+    JARVIS, a clean stop), ``after_term`` or ``after_kill``.
     """
     if phase not in {"received", "stopped"}:
         raise ValueError("termination phase must be 'received' or 'stopped'")
+    if child_ended is not None and child_ended not in _CHILD_ENDED:
+        raise ValueError(
+            "termination child_ended must be one of " + ", ".join(sorted(_CHILD_ENDED))
+        )
     validated_id = validate_execution_id(execution_id)
     root = Path(execution_root)
     if root.name != validated_id:
@@ -2459,6 +2472,12 @@ def record_scheduler_termination(
             termination["stop_return_code"] = stop_return_code
         if child_reaped is not None:
             termination["child_reaped"] = child_reaped
+        if child_ended is not None:
+            termination["child_ended"] = child_ended
+        if child_return_code is not None:
+            termination["child_return_code"] = child_return_code
+        if stop_wait is not None:
+            termination["stop_wait"] = stop_wait
     ExecutionStore(root.parent, current.pipeline_id).update(
         validated_id,
         metadata={"termination": termination},
@@ -2576,6 +2595,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
     termination.add_argument("--signal")
     termination.add_argument("--stop-return-code", type=int)
     termination.add_argument("--child-reaped", choices=("true", "false"))
+    termination.add_argument("--child-ended", choices=sorted(_CHILD_ENDED))
+    termination.add_argument("--child-return-code", type=int)
+    termination.add_argument("--stop-wait", type=int)
     arguments = parser.parse_args(argv)
     if arguments.command == "termination":
         reason = record_scheduler_termination(
@@ -2589,6 +2611,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
                 if arguments.child_reaped is None
                 else arguments.child_reaped == "true"
             ),
+            child_ended=arguments.child_ended,
+            child_return_code=arguments.child_return_code,
+            stop_wait=arguments.stop_wait,
         )
         print(reason)
         return 0

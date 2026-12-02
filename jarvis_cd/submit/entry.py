@@ -117,7 +117,10 @@ class Entry:
 
     def _record_termination(self, phase: str, signal_name: Optional[str] = None,
                             stop_return_code: Optional[int] = None,
-                            child_reaped: Optional[bool] = None) -> Optional[str]:
+                            child_reaped: Optional[bool] = None,
+                            child_ended: Optional[str] = None,
+                            child_return_code: Optional[int] = None,
+                            stop_wait: Optional[int] = None) -> Optional[str]:
         if self.root is None:
             return None
         from jarvis_cd.core.execution import record_scheduler_termination
@@ -125,7 +128,9 @@ class Entry:
         try:
             return record_scheduler_termination(
                 self.root, self.root.name, phase=phase, signal_name=signal_name,
-                stop_return_code=stop_return_code, child_reaped=child_reaped)
+                stop_return_code=stop_return_code, child_reaped=child_reaped,
+                child_ended=child_ended, child_return_code=child_return_code,
+                stop_wait=stop_wait)
         except Exception as exc:
             print(f"JARVIS: could not record termination: {exc}", file=sys.stderr)
             return None
@@ -156,14 +161,54 @@ class Entry:
         print(f"Wrote hostfile: {hostfile}")
         print("".join(f"{host}\n" for host in hosts), end="", flush=True)
 
+    def _wait_for_exit(self, child: subprocess.Popen, seconds: int) -> bool:
+        """Wait up to ``seconds`` for the child to exit without a signal from JARVIS.
+
+        A package's ``stop()`` asks its application to end; many do so
+        asynchronously (a file they poll, a signal handled at the next step),
+        so ``ppl stop`` returning does not mean the application has ended.
+        A scheduler TERM arriving meanwhile ends the wait early.
+        """
+        interrupted = _Termination()
+        previous = signal.signal(signal.SIGTERM, interrupted)
+        try:
+            deadline = time.monotonic() + seconds
+            while child.poll() is None:
+                if interrupted.signal_name:
+                    print(f"JARVIS: {interrupted.signal_name} received while waiting "
+                          "for the pipeline child to exit", flush=True)
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    child.wait(timeout=min(remaining, 1.0))
+                except subprocess.TimeoutExpired:
+                    pass
+            return True
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
     def terminate(self, child: subprocess.Popen, signal_name: Optional[str],
                   by_file: bool) -> int:
+        """Stop the pipeline child on a stop request or a scheduler TERM.
+
+        For a stop request on a run, ``ppl stop`` calls each package's
+        ``stop()``, and when it succeeds the child gets ``stop_wait`` seconds
+        to exit on its own before it is signalled. Otherwise (a failed or
+        timed-out ``ppl stop``, a cancel, a scheduler TERM) the child and its
+        descendants are TERMed at once. A TERMed child gets ``stop_grace``
+        seconds before KILL. ``termination.child_ended`` records which
+        happened.
+        """
         reason = self._record_termination(phase="received",
                                           signal_name=signal_name or "TERM")
         if reason is None:
             reason = "stop_request" if by_file else "scheduler"
         print(f"JARVIS: termination reason={reason}", flush=True)
         stop_rc: Optional[int] = None
+        stop_wait: Optional[int] = None
+        ended_on_its_own = False
         action = self.arguments.action
         if reason == "stop_request" and action == "run":
             print("JARVIS: ppl stop BEGIN", flush=True)
@@ -171,16 +216,42 @@ class Entry:
                                  _environment(self.arguments, "stop"),
                                  timeout=self.arguments.stop_timeout)
             print(f"JARVIS: ppl stop END rc={stop_rc}", flush=True)
-        _signal_tree(child, signal.SIGTERM)
-        try:
-            child.wait(timeout=self.arguments.stop_grace)
-        except subprocess.TimeoutExpired:
-            print("JARVIS: pipeline child ignored TERM; sending KILL", flush=True)
-            _signal_tree(child, getattr(signal, "SIGKILL", signal.SIGTERM))
-            child.wait()
-        print("JARVIS: pipeline child reaped", flush=True)
+            if stop_rc == 0:
+                wait_seconds: int = self.arguments.stop_wait
+                stop_wait = wait_seconds
+                print(f"JARVIS: waiting up to {wait_seconds}s for the pipeline child "
+                      "to exit on its own", flush=True)
+                ended_on_its_own = self._wait_for_exit(child, wait_seconds)
+        if ended_on_its_own:
+            child_ended = "on_its_own"
+            print(f"JARVIS: pipeline child exited on its own rc={child.returncode}",
+                  flush=True)
+            # Orphans left in the child's process group, if any; the reaped
+            # child's pid is not walked, since it may already be reused.
+            killpg = getattr(os, "killpg", None)
+            if killpg is not None:
+                try:
+                    killpg(child.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        else:
+            if child.poll() is None and stop_wait is not None:
+                print("JARVIS: pipeline child still running after stop; sending TERM",
+                      flush=True)
+            child_ended = "on_its_own" if child.poll() is not None else "after_term"
+            _signal_tree(child, signal.SIGTERM)
+            try:
+                child.wait(timeout=self.arguments.stop_grace)
+            except subprocess.TimeoutExpired:
+                print("JARVIS: pipeline child ignored TERM; sending KILL", flush=True)
+                _signal_tree(child, getattr(signal, "SIGKILL", signal.SIGTERM))
+                child.wait()
+                child_ended = "after_kill"
+        print(f"JARVIS: pipeline child reaped ({child_ended})", flush=True)
         self._record_termination(phase="stopped", stop_return_code=stop_rc,
-                                 child_reaped=True)
+                                 child_reaped=True, child_ended=child_ended,
+                                 child_return_code=child.returncode,
+                                 stop_wait=stop_wait)
         if reason == "stop_request":
             return 0 if not stop_rc else 1
         return 143
@@ -243,6 +314,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--suffix")
     parser.add_argument("--nodes", type=int, default=1)
     parser.add_argument("--stop-timeout", type=int, default=60)
+    parser.add_argument("--stop-wait", type=int, default=120)
     parser.add_argument("--stop-grace", type=int, default=20)
     parser.add_argument("--action", choices=("run", "install"), default="run")
     parser.add_argument("--action-arg", action="append")
