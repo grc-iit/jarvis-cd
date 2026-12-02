@@ -129,7 +129,7 @@ terminal record is returned unchanged. In Python they are
 | Command | Scheduler action | Final state |
 |---------|------------------|-------------|
 | `execution cancel` | PSI/J `executor.cancel(job)` (Slurm: `scancel -Q <job>`) | `canceled`, unless the job had already reached another terminal state |
-| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, then reaps the pipeline | `completed` after a clean stop, `failed` if `ppl stop` failed; a job that has not started, or whose pipeline has no package declaring its own `stop()`, is cancelled instead (`canceled`) |
+| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, waits up to `scheduler.stop_wait` (default 120 s) for the pipeline to end on its own, signals it only if it has not, then reaps it | `completed` after a clean stop, `failed` if `ppl stop` failed; a job that has not started, or whose pipeline has no package declaring its own `stop()`, is cancelled instead (`canceled`) |
 
 These commands record their work in the execution's `metadata`:
 
@@ -145,7 +145,11 @@ These commands record their work in the execution's `metadata`:
 - `termination`: written by the job entry on a stop request or a TERM. It holds `reason`
   (`stop_request`, `cancel_request` or `scheduler` for a time limit or an
   external `scancel`), `signal`, `received_at`, `stopped_at`,
-  `stop_return_code` and `child_reaped`.
+  `stop_return_code`, `child_reaped`, `child_ended` (`on_its_own` when the
+  pipeline ended without a signal from JARVIS, a clean stop; `after_term` or
+  `after_kill` when it had to be signalled), `child_return_code`, and
+  `stop_wait` (seconds allowed for the pipeline to end on its own after a
+  successful `ppl stop`; absent when no such wait happened).
 - `scheduler_job`: when the allocation really started, written once by the
   run (or install job) inside it, at the point every component is written
   `waiting` with hosts: `{provider, job_id, started_at, source}`.

@@ -1,10 +1,13 @@
 """The scheduler block maps onto one PSI/J job that covers every package slice."""
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from jarvis_cd.core.scheduler import Scheduler, node_shape
-from jarvis_cd.submit.entry import allocation_hosts
+from jarvis_cd.submit import entry as entry_module
+from jarvis_cd.submit.entry import Entry, _parser, allocation_hosts
 
 
 def _mapping(tmp_path: Path, **spec):
@@ -93,3 +96,52 @@ def test_local_job_runs_on_the_hosts_sealed_at_submit(tmp_path):
     batch = Scheduler({"name": "slurm"}, tmp_path / "b", pipeline_name="demo", pipeline_yaml="p.yaml",
                       local_hosts=["vm-0"])
     assert "--nodefile" not in batch.entry_arguments()
+
+
+def _stopping_entry(tmp_path, monkeypatch, stop_wait):
+    """An entry whose ``ppl stop`` only writes the ABORT file an application polls."""
+    abort = tmp_path / "ABORT"
+    recorded = {}
+
+    def fake_stop(commands, env, timeout=None):
+        abort.touch()
+        return 0
+
+    def record(self, phase, **fields):
+        recorded[phase] = fields
+        return None
+
+    monkeypatch.setattr(entry_module, "_run_steps", fake_stop)
+    monkeypatch.setattr(Entry, "_record_termination", record)
+    arguments = _parser().parse_args([
+        "--provider", "local", "--work-dir", str(tmp_path), "--hostfile",
+        str(tmp_path / "hostfile"), "--pipeline-yaml", "p.yaml",
+        "--stop-wait", str(stop_wait), "--stop-grace", "5"])
+    return Entry(arguments), abort, recorded
+
+
+def test_stop_request_lets_the_application_end_on_its_own(tmp_path, monkeypatch):
+    entry, abort, recorded = _stopping_entry(tmp_path, monkeypatch, stop_wait=30)
+    # Notices the stop only on its next poll, well after ppl stop returns.
+    script = ("import pathlib, sys, time\n"
+              f"abort = pathlib.Path({str(abort)!r})\n"
+              "while not abort.exists():\n"
+              "    time.sleep(0.1)\n"
+              "time.sleep(1.5)\n"
+              "sys.exit(0)\n")
+    child = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+    assert entry.terminate(child, None, by_file=True) == 0
+    assert child.returncode == 0
+    stopped = recorded["stopped"]
+    assert stopped["child_ended"] == "on_its_own"
+    assert stopped["child_return_code"] == 0
+    assert stopped["stop_wait"] == 30
+
+
+def test_stop_request_signals_an_application_that_does_not_end(tmp_path, monkeypatch):
+    entry, _abort, recorded = _stopping_entry(tmp_path, monkeypatch, stop_wait=1)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    assert entry.terminate(child, None, by_file=True) == 0
+    assert recorded["stopped"]["child_ended"] == "after_term"
+    assert child.returncode != 0

@@ -138,8 +138,9 @@ pkgs:
 | `output`, `error` | `JobSpec.stdout_path`, `stderr_path` | exact paths, no `%` patterns |
 | `hostfile` | (used by Jarvis) | Direct scheduler use defaults to `${SHARED_DIR}/hostfile.txt`; `Pipeline.submit` isolates it per execution |
 | `suffix` | (used by Jarvis) | Appended to every allocated hostname, e.g. `-40g` to target a 40GbE NIC |
-| `stop_timeout` | (used by Jarvis) | Seconds `jarvis ppl stop` may take after `jarvis execution stop` (default 60) |
-| `stop_grace` | (used by Jarvis) | Seconds the pipeline child gets after TERM before KILL (default 20, below Slurm's usual 30 s KillWait) |
+| `stop_timeout` | (used by Jarvis) | Seconds `jarvis ppl stop` may take after `jarvis execution stop` (default 60, 1..86400) |
+| `stop_wait` | (used by Jarvis) | Seconds the pipeline child gets to exit on its own after a successful `ppl stop`, before it is signalled (default 120, 0..86400; `0` signals at once). A package's `stop()` often only asks its application to end (a file it polls, a signal it handles at its next step) |
+| `stop_grace` | (used by Jarvis) | Seconds the pipeline child gets after TERM before KILL (default 20, 0..3600, below Slurm's usual 30 s KillWait) |
 
 A Slurm job that requests ranks also gets `slurm.ntasks-per-core: 1` (see
 [Whole cores per rank](#whole-cores-per-rank)). PSI/J always renders the
@@ -535,11 +536,24 @@ which schedulers send one), the entry does this, in order:
    finds the claim taken skips the package, logging `already being stopped by
    another stop in this execution`. A failed `stop()` keeps its claim and is
    reported through `ppl stop`'s return code; it is not retried.
-3. TERMs the pipeline child and its descendants, waits up to `stop_grace`,
-   KILLs whatever is left, and reaps the child.
-4. Records `stopped_at`, `stop_return_code` and `child_reaped`. The return
+3. For `stop_request`, when `ppl stop` succeeded: waits up to `stop_wait`
+   for the pipeline child to exit on its own. A package's `stop()` is a
+   request; an application that honors it asynchronously (a file it polls, a
+   signal it handles at its next step) still has to notice it, finish and
+   write its results, and the child then tears the pipeline down. Signalling
+   the child right after `ppl stop` would cut that short. The job's walltime
+   still bounds the wait. A scheduler TERM arriving during the wait ends it.
+4. If the child is still running (always, after a failed or timed-out
+   `ppl stop`, a cancel or a scheduler TERM), TERMs the pipeline child and its
+   descendants, waits up to `stop_grace`, KILLs whatever is left, and reaps
+   the child. A child that ended on its own only has stragglers in its process
+   group TERMed.
+5. Records `stopped_at`, `stop_return_code`, `child_reaped`, `child_ended`
+   (`on_its_own`: no signal from JARVIS, a clean stop; `after_term`;
+   `after_kill`), `child_return_code`, and `stop_wait` (the seconds it
+   allowed, present only when it waited). The return
    code is `0` after a clean stop, `1` if `ppl stop` failed, `143` otherwise.
-5. Finalizes the record and writes `exit_code`. A live `cancel_request`
+6. Finalizes the record and writes `exit_code`. A live `cancel_request`
    commits `canceled`, a clean stop commits `completed`, and a failed stop
    commits `failed` with a "could not stop the pipeline cleanly" error.
 
@@ -1255,10 +1269,13 @@ on it, or list it after the solver.
 For the viz-plus-solver demo above, the service comes first. pvserver starts and its supervisor reports `ready`. xcompact3d then runs on
 its 12 nodes while pvserver serves on the other 4. When xcompact3d returns,
 `after_steps: auto` stops pvserver and the execution completes. Before then,
-`jarvis execution stop` asks the job entry to stop. It runs `ppl stop`, then TERMs the pipeline child
-and its whole process tree. That stops both the paraview supervisor (which
-finalizes its service runtime as `stopped`) and the solver's `mpirun`, before
-the record is finalized.
+`jarvis execution stop` asks the job entry to stop. It runs `ppl stop`, which
+stops pvserver, waits up to `stop_wait` for the pipeline child to end on its
+own, then TERMs the child and its whole process tree if it is still running
+(here the solver's `mpirun`, whose `stop()` does nothing because it runs to
+completion). The
+paraview supervisor finalizes its service runtime as `stopped` before the
+record is finalized.
 
 ## Whole cores per rank
 
