@@ -276,7 +276,8 @@ def install_estimate(ppl, *, install_check: bool,
     for pkg_def in spack_pkgs:
         pkg_id = str(pkg_def.get("pkg_id"))
         name = placement.spec_name(pkg_def)
-        check = placement.estimate("check", name, costs)
+        legacy = placement.legacy_spec_name(pkg_def)
+        check = placement.estimate("check", name, costs, legacy=legacy)
         packages.append({"pkg_id": pkg_id, "method": "spack", "phase": "check",
                          "seconds": check["seconds"], "basis": check["basis"]})
         if install_check:
@@ -291,7 +292,8 @@ def install_estimate(ppl, *, install_check: bool,
                                     or h.startswith(str(entry.get("hash") or "-"))
                                     for h in built)]
             skipped = len(entries) - len(remaining)
-            full = placement.estimate("build", name, costs, _missing_names(remaining))
+            full = placement.estimate("build", name, costs, _missing_names(remaining),
+                                       legacy)
             basis = full["basis"]
             if skipped:
                 basis += f"; {skipped} of {len(entries)} missing node(s) already built"
@@ -300,7 +302,7 @@ def install_estimate(ppl, *, install_check: bool,
             if full.get("unmeasured"):
                 item["unmeasured"] = full["unmeasured"]
         else:
-            full = placement.estimate("build", name, costs, None)
+            full = placement.estimate("build", name, costs, None, legacy)
             item.update(seconds=full["seconds"], basis=full["basis"]
                         + (f"; check record not used ({record['why']})"
                            if full["seconds"] is None and record.get("why") else ""))

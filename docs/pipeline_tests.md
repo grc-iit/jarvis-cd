@@ -864,16 +864,25 @@ When at least one copy is found, JARVIS raises an answerable `site_copy`
 issue, "use the site's copy or build with Spack", and does not plan that
 package with Spack in this run. The issue (`scope: package`, `package`: the
 Spack name, `schema_site_copies: jarvis.site-copies.v1`) carries `needs`
-(the query's versions, variants, compiler, MPI and `^` dependencies, and
-the site's recorded MPI), `searched[]` (every command run and what it
-found), `pkg_ids`, `recommended`, `recommendation_reason` and
-`candidates[]`. Each site candidate has `id` (`site-1`, ...), `constraint`
-(`module:<module>`, `spack:/<hash7>` or `graph:<name>@<version>`), `label`,
-`version`, `modules` (in load order), `implies` (`mpi`, `loads`,
-`load_first`, `depends_on`), `prefix`, `fits`, `why` and `does`. Where they
-are known it also has `module_dir`, `module_file`, `spack_root`,
-`spack_hash`, `compiler` and `flavor`. The last candidate is always
+(the query's versions, variants, compiler, MPI and `^` dependencies, the
+root's repo `namespace`, and the site's recorded MPI), `searched[]` (every
+command run and what it found), `pkg_ids`, `recommended`,
+`recommendation_reason` and `candidates[]`. Each site candidate has `id`
+(`site-1`, ...), `constraint` (`module:<module>`, `spack:/<hash7>` or
+`graph:<name>@<version>`), `label`, `version`, `modules` (in load order),
+`implies` (`mpi`, `loads`, `load_first`, `depends_on`), `prefix`, `fits`,
+`why` and `does`. Where they are known it also has `module_dir`,
+`module_file`, `spack_root`, `spack_hash`, `namespace` (the Spack repo that
+built it), `compiler` and `flavor`. The last candidate is always
 `{id: spack_build, constraint: spack}`.
+
+The Spack name is the query's root read the way Spack reads it: an optional
+repo namespace, then the package name. So
+`semba.semba-fdtd@2026.12.01 build_type=Debug` searches for `semba-fdtd`
+(`spack find --json semba-fdtd`, modules named `semba-fdtd`), and finds
+copies from any repo. A Spack copy built from another repo than the one
+the query names doesn't fit; a copy whose repo is not recorded (a module)
+is not held against it.
 
 A copy fits when its version satisfies the query's versions (Spack rules:
 `3.3` matches 3.3.0, `=3.3` is exact, `4:5` is a range), it has the variants
@@ -910,6 +919,26 @@ When nothing is found, nothing is asked. The install report's
 `fact: true`, `method: spack`, `searched[]`), and the Spack path runs as
 before. A later `not_installed` for the package carries the fact as its
 evidence.
+
+When copies are found but each is known to be another build (another
+variant, version, hash, repo or MPI, each read from the copy itself),
+nothing is asked either. `site_copies.facts[]` holds a `site_copy_mismatch`
+fact (`answerable: false`, `fact: true`, `method: spack`). Its question
+says the site has the package but not the one asked for, names each copy
+with its variants and hash and why it doesn't fit, and says the query is
+not installed here and JARVIS installs it with Spack. `installed[]` lists
+each copy (`label`, `source`, `version`, `namespace`, `spack_hash`,
+`spack_root`, `modules`, `variants`, `why`). The package's
+`site_copies.packages` entry has `status: mismatch`, and the Spack path
+runs. A copy whose fit can't be read, such as a module whose variants are
+unknown or a copy that doesn't load, keeps the `site_copy` question.
+
+An earlier JARVIS stopped the Spack name at the first dot, so it filed a
+namespaced query's answers and costs under the repo namespace (`semba`).
+These are still read: a `site_copy` answer for the same query is re-filed
+under the package name (the log says so), a placement answer is used with
+`decision_filed_under` on its item, and a check or build time the package
+name lacks is used with a basis that names the old key.
 
 The search runs once per package and query, on the host that plans the
 Spack install. A fresh env capture (a load after an install) and a plan-only
