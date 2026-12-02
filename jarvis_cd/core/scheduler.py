@@ -135,6 +135,8 @@ class SchedulerControlResult:
 
 
 _DEFAULT_STOP_TIMEOUT_SECONDS = 60
+#: an application can poll for its stop (a file, a flag) tens of seconds apart
+_DEFAULT_STOP_WAIT_SECONDS = 120
 _DEFAULT_STOP_GRACE_SECONDS = 20
 
 
@@ -275,6 +277,7 @@ _STRUCTURAL_KEYS = {
     "pre_cmds",
     "post_cmds",
     "stop_timeout",
+    "stop_wait",
     "stop_grace",
     "output",
     "error",
@@ -480,6 +483,13 @@ class Scheduler:
             or not 1 <= stop_timeout <= 86_400
         ):
             raise ValueError("scheduler.stop_timeout must be 1..86400 seconds")
+        stop_wait = self.spec.get("stop_wait", _DEFAULT_STOP_WAIT_SECONDS)
+        if (
+            isinstance(stop_wait, bool)
+            or not isinstance(stop_wait, int)
+            or not 0 <= stop_wait <= 86_400
+        ):
+            raise ValueError("scheduler.stop_wait must be 0..86400 seconds")
         stop_grace = self.spec.get("stop_grace", _DEFAULT_STOP_GRACE_SECONDS)
         if (
             isinstance(stop_grace, bool)
@@ -488,6 +498,7 @@ class Scheduler:
         ):
             raise ValueError("scheduler.stop_grace must be 0..3600 seconds")
         self.stop_timeout = stop_timeout
+        self.stop_wait = stop_wait
         self.stop_grace = stop_grace
 
         default_hostfile = str(self.shared_dir / "hostfile.txt")
@@ -645,6 +656,8 @@ class Scheduler:
             str(self._mapping["node_count"]),
             "--stop-timeout",
             str(self.stop_timeout),
+            "--stop-wait",
+            str(self.stop_wait),
             "--stop-grace",
             str(self.stop_grace),
             "--action",
