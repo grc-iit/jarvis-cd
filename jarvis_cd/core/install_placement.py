@@ -83,12 +83,41 @@ def short_threshold(phase: str) -> float:
     return _env_float("JARVIS_PLACEMENT_SHORT_BUILD_SECONDS", 1800)
 
 
-def spec_name(pkg_def: Mapping[str, Any]) -> str:
-    """The Spack package a pipeline package installs (its query's root name)."""
+def _query(pkg_def: Mapping[str, Any]) -> str:
     config = pkg_def.get("config", {}) or {}
-    query = str(config.get("install_query") or config.get("install") or "").strip()
-    match = re.match(r"\s*([A-Za-z0-9_][A-Za-z0-9_-]*)", query)
-    return match.group(1).lower() if match else str(pkg_def.get("pkg_id") or "pkg")
+    return str(config.get("install_query") or config.get("install") or "").strip()
+
+
+def spec_name(pkg_def: Mapping[str, Any]) -> str:
+    """The Spack package a pipeline package installs (its query's root name).
+
+    Read the way Spack reads a spec's root: an optional ``namespace.``
+    prefix, then the package name, so ``semba.semba-fdtd@1 +x`` names
+    ``semba-fdtd`` (:func:`spec_namespace` gives ``semba``).
+    """
+    from jarvis_cd.core.site_copies import spec_root
+
+    name = spec_root(_query(pkg_def))[1]
+    return name.lower() if name else str(pkg_def.get("pkg_id") or "pkg")
+
+
+def spec_namespace(pkg_def: Mapping[str, Any]) -> Optional[str]:
+    """The Spack repo namespace the query's root names, if any."""
+    from jarvis_cd.core.site_copies import spec_root
+
+    return spec_root(_query(pkg_def))[0]
+
+
+def legacy_spec_name(pkg_def: Mapping[str, Any]) -> Optional[str]:
+    """The name an earlier JARVIS filed a namespaced query under, else ``None``.
+
+    It stopped at the first dot, so ``semba.semba-fdtd`` was filed as
+    ``semba`` (the repo namespace). Decisions and costs recorded then are
+    read through this name.
+    """
+    match = re.match(r"\s*([A-Za-z0-9_][A-Za-z0-9_-]*)", _query(pkg_def))
+    old = match.group(1).lower() if match else None
+    return old if old and old != spec_name(pkg_def) else None
 
 
 def _human(seconds: Optional[float]) -> str:
@@ -527,7 +556,8 @@ def measured_nodes(costs: Mapping[str, Mapping[str, Any]],
 
 
 def estimate(phase: str, name: str, costs: Mapping[str, Mapping[str, Any]],
-             missing: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+             missing: Optional[Sequence[str]] = None,
+             legacy: Optional[str] = None) -> Dict[str, Any]:
     """Measured seconds and cost class of one package's check or build.
 
     Only what this site measured counts. A check uses its last measured
@@ -535,16 +565,30 @@ def estimate(phase: str, name: str, costs: Mapping[str, Mapping[str, Any]],
     ``node_build_seconds`` (Spack ``install_times.json``), and stays unknown
     while any of them was never built here; with no node list, the last whole
     build of ``name`` is used. Unknown seconds are class ``long``, and
-    ``unmeasured`` names the nodes nobody has timed.
+    ``unmeasured`` names the nodes nobody has timed. A whole check or build
+    ``name`` lacks is read from ``legacy`` (:func:`legacy_spec_name`), and the
+    basis says so.
     """
-    prior = costs.get(name) or {}
+    prior = dict(costs.get(name) or {})
+    filed = ""
+    old = costs.get(legacy) if legacy else None
+    if isinstance(old, Mapping):
+        for field_name, fields in (("check_seconds", ("check_seconds", "check_host",
+                                                      "checked_at")),
+                                   ("build_seconds", ("build_seconds", "build_host",
+                                                      "built_at", "built_nodes"))):
+            if prior.get(field_name) is None and old.get(field_name) is not None:
+                prior.update({key: old.get(key) for key in fields})
+                if field_name == ("check_seconds" if phase == "check" else "build_seconds"):
+                    filed = (f"; recorded under {legacy!r}, the repo namespace an earlier "
+                             "JARVIS took for the package name")
     seconds: Optional[float] = None
     unmeasured: List[str] = []
     if phase == "check":
         if prior.get("check_seconds") is not None:
             seconds = float(prior["check_seconds"])
             basis = (f"prior check of {name} at this site ({prior.get('check_host')}, "
-                     f"{prior.get('checked_at')})")
+                     f"{prior.get('checked_at')}){filed}")
         else:
             basis = f"unmeasured: {name} was never checked at this site"
     elif missing is not None:
@@ -561,7 +605,7 @@ def estimate(phase: str, name: str, costs: Mapping[str, Mapping[str, Any]],
     elif prior.get("build_seconds") is not None:
         seconds = float(prior["build_seconds"])
         basis = (f"prior build of {name} at this site ({prior.get('build_host')}, "
-                 f"{prior.get('built_at')}, {prior.get('built_nodes')} nodes)")
+                 f"{prior.get('built_at')}, {prior.get('built_nodes')} nodes){filed}")
     else:
         basis = f"unmeasured: {name} was never built or fully checked at this site"
     threshold = short_threshold(phase)
@@ -1277,7 +1321,8 @@ class PlacementResolver:
         estimates = {
             str(pkg_def.get("pkg_id")): estimate(
                 phase, spec_name(pkg_def), self.costs,
-                None if missing is None else missing.get(str(pkg_def.get("pkg_id"))))
+                None if missing is None else missing.get(str(pkg_def.get("pkg_id"))),
+                legacy_spec_name(pkg_def))
             for pkg_def in pkg_defs}
         # a login_limited check answer given while a check here was never timed
         # and none was timed long does not cover checks later timed long
@@ -1295,11 +1340,19 @@ class PlacementResolver:
                     "override_issue_id": override["issue_id"]}
             entry = next((e for e in self.decisions.package_entries(name)
                           if e.get("subject") == f"install_placement.{phase}"), None)
+            legacy = legacy_spec_name(pkg_def)
+            if entry is None and legacy:
+                # an earlier JARVIS filed it under the query's repo namespace
+                entry = next((e for e in self.decisions.package_entries(legacy)
+                              if e.get("subject") == f"install_placement.{phase}"), None)
+                if entry is not None:
+                    item["decision_filed_under"] = legacy
             choice = source = None
             if entry is not None:
                 choice, source = entry["constraint"], "package_decision"
                 self.context.note_decision(override, entry, source="decisions_file",
-                                           path=self.decisions.path, package=name)
+                                           path=self.decisions.path,
+                                           package=item.get("decision_filed_under", name))
             else:
                 answer = self._answer(override)
                 if answer is not None:

@@ -197,6 +197,36 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(newer[0]['_deps'][0]['version'], '4.1')
         self.assertEqual(sc.parse_spack_find_d(SPACK_FIND_D)[MPI_HASH]['prefix'], MPI_PREFIX)
 
+    def test_a_namespaced_root_names_the_package(self):
+        from jarvis_cd.core import install_placement as placement
+
+        query = ('semba.semba-fdtd@2026.12.01%gcc@11.4.0 build_type=Debug '
+                 '^hdf5/l5nbskz ^openmpi/og56sxz')
+        self.assertEqual(sc.spec_root(query), ('semba', 'semba-fdtd'))
+        self.assertEqual(sc.spec_root('ior@3.3 ^mpich'), (None, 'ior'))
+        needs = sc.parse_needs(query)
+        self.assertEqual((needs.name, needs.namespace), ('semba-fdtd', 'semba'))
+        self.assertEqual(needs.root.variants, {'build_type': 'Debug'})
+        self.assertTrue(needs.root.text().startswith('semba.semba-fdtd@2026.12.01'))
+        pkg = spack_pkg(query, name='fdtd')
+        self.assertEqual(placement.spec_name(pkg), 'semba-fdtd')
+        self.assertEqual(placement.spec_namespace(pkg), 'semba')
+        self.assertEqual(placement.legacy_spec_name(pkg), 'semba')
+        self.assertIsNone(placement.legacy_spec_name(spack_pkg('ior@3.3')))
+
+    def test_costs_filed_under_the_namespace_are_read(self):
+        from jarvis_cd.core import install_placement as placement
+
+        costs = {'semba': {'check_seconds': 40.0, 'check_host': 'h', 'checked_at': 't',
+                           'build_seconds': 900.0},
+                 'semba-fdtd': {'build_seconds': 600.0}}
+        check = placement.estimate('check', 'semba-fdtd', costs, legacy='semba')
+        self.assertEqual(check['seconds'], 40.0)
+        self.assertIn("recorded under 'semba'", check['basis'])
+        build = placement.estimate('build', 'semba-fdtd', costs, None, 'semba')
+        self.assertEqual(build['seconds'], 600.0)
+        self.assertNotIn("recorded under", build['basis'])
+
 
 class TestDiscovery(unittest.TestCase):
     def setUp(self):
@@ -408,6 +438,21 @@ class TestRecommendation(unittest.TestCase):
         self.assertIn('/other/openmpi', why)
         self.assertTrue(sc.evaluate(copy, sc.parse_needs('ior', '^openmpi/z', MPI_PREFIX))[0])
 
+    def test_a_copy_from_another_repo_does_not_fit(self):
+        copy = dict(self.copies()[0])
+        copy['namespace'] = 'builtin'
+        self.assertTrue(sc.evaluate(copy, sc.parse_needs('builtin.ior@3.3'))[0])
+        fits, why, known = sc.assess(copy, sc.parse_needs('mine.ior@3.3'))
+        self.assertFalse(fits)
+        self.assertTrue(known)
+        self.assertIn('built from the builtin repo', why)
+        # a copy that records no repo or variants: not held against it, and
+        # not a known misfit
+        bare = {k: v for k, v in copy.items() if k != 'namespace'}
+        bare['variants'] = None
+        self.assertTrue(sc.evaluate(bare, sc.parse_needs('mine.ior@3.3'))[0])
+        self.assertFalse(sc.assess(bare, sc.parse_needs('mine.ior+hdf5'))[2])
+
 
 class _Case(unittest.TestCase):
     def setUp(self):
@@ -513,6 +558,38 @@ class TestResolution(_Case):
         self.assertTrue(fact['question'].startswith('No site copy of lammps was found'))
         self.assertIn('lammps', context.site_copy_facts['md'])
         self.assertEqual(ppl.packages[0]['config'], spack_pkg('lammps', name='md')['config'])
+
+    def test_another_variant_only_is_a_mismatch_fact_and_spack_runs(self):
+        ppl = FakePipeline(self.jarvis, [spack_pkg('ior@3.3 +hdf5')])
+        context = self.context()
+        summary = self.resolve(ppl, context, fake_login(avail='', spider=''))
+        self.assertEqual((summary['held'], context.issues), ([], []))
+        fact = summary['facts'][0]
+        self.assertEqual((fact['kind'], fact['answerable']), ('site_copy_mismatch', False))
+        self.assertTrue(fact['question'].startswith(
+            'The site has 1 copy of ior, but not the one asked for'))
+        self.assertIn('~hdf5', fact['question'])
+        self.assertIn('ior@3.3 +hdf5 is not installed here', fact['question'])
+        self.assertEqual(fact['installed'][0]['spack_hash'], IOR_HASH)
+        self.assertEqual(summary['packages']['bench']['status'], 'mismatch')
+        self.assertEqual(ppl.packages[0]['config'], spack_pkg('ior@3.3 +hdf5')['config'])
+
+    def test_an_answer_filed_under_the_namespace_is_refiled(self):
+        query = 'mine.ior@3.3'
+        Decisions(self.tmp / 'decisions.yaml').record(
+            {'kind': 'site_copy', 'subject': 'site_copy', 'issue_id': 'sha256:old',
+             'scope': 'package', 'package': 'mine'},
+            {'constraint': 'spack'}, {'needs': sc.parse_needs(query).key()})
+
+        def no_search(*_args, **_kwargs):
+            raise AssertionError('a recorded answer must not search again')
+
+        ppl = FakePipeline(self.jarvis, [spack_pkg(query)])
+        summary = self.resolve(ppl, self.context(), login=no_search, spack=no_search)
+        self.assertEqual(summary['packages']['bench']['status'], 'recorded')
+        stored = Decisions(self.tmp / 'decisions.yaml')
+        self.assertEqual(stored.package_entries('mine'), [])
+        self.assertEqual(stored.package_entries('ior')[0]['refiled_from'], 'mine')
 
     def test_a_root_of_the_pipelines_spack_lock_is_jarvis_own_build(self):
         env_dir = self.tmp / 'env'

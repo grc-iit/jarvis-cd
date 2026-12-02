@@ -17,15 +17,24 @@ already has:
   this site (``{name, version, modules, modulepath, prefix, label, implies}``).
 
 Found copies are an answerable ``site_copy`` issue: "use the site's copy or
-build with Spack". Every candidate carries a label, version, modules,
-implies, whether it fits the package's needs (its version range, MPI and
-variants) and why; ``recommended`` is the best copy that fits, else the
-Spack build, with the reason. The answer is recorded per site (the decisions
-store), so the question is not asked again for the same needs. Choosing a
+build with Spack". The package is the query's root name read the way Spack
+reads it (``ns.name`` names ``name`` from the repo ``ns``), and every copy of
+that name is found whatever repo built it. Every candidate carries a label,
+version, modules, implies, whether it fits the package's needs (its version
+range, repo namespace, MPI and variants) and why; ``recommended`` is the
+best copy that fits, else the Spack build, with the reason. The answer is
+recorded per site (the decisions store), so the question is not asked again
+for the same needs; one an earlier JARVIS filed under the query's repo
+namespace is read and re-filed under the package name. Choosing a
 copy makes the package's ``install_method`` ``site``: :func:`site_run` loads
 those modules (or ``spack load``s that site install) into the pipeline's env,
 and nothing is built. No copy found is a ``site_copy_none`` fact (not a
-question): the Spack path runs as before.
+question): the Spack path runs as before. Copies found that are each known to
+be another build (another variant, version, hash, repo or MPI, read from the
+copy itself) are a ``site_copy_mismatch`` fact: it names each copy, its
+variants and hash and why it is not the one asked for, and the Spack path
+builds the query. A copy whose fit can't be read (a module's variants) keeps
+the question.
 
 Each site Spack is probed first (:mod:`jarvis_cd.core.spack_health`): one
 that is broken apart from any package is returned as its ``failure``
@@ -63,6 +72,7 @@ from jarvis_cd.core.spack_install import (
 SCHEMA = "jarvis.site-copies.v1"
 KIND = "site_copy"
 NONE_KIND = "site_copy_none"
+MISMATCH_KIND = "site_copy_mismatch"
 SUBJECT = "site_copy"
 SPACK_BUILD = "spack"
 METHOD = "site"
@@ -85,7 +95,7 @@ _INFINITE = ("develop", "main", "master", "head", "trunk", "stable")
 
 @dataclass
 class Requirement:
-    """One node of a Spack query: name, versions, variants, compiler."""
+    """One node of a Spack query: namespace, name, versions, variants, compiler."""
 
     name: Optional[str] = None
     versions: List[str] = field(default_factory=list)
@@ -93,9 +103,11 @@ class Requirement:
     compiler: Optional[str] = None
     hash: Optional[str] = None
     unparsed: List[str] = field(default_factory=list)
+    #: the recipe repo a fully qualified name gives (``builtin`` of ``builtin.zlib``)
+    namespace: Optional[str] = None
 
     def text(self) -> str:
-        parts = [self.name or ""]
+        parts = [(f"{self.namespace}." if self.namespace else "") + (self.name or "")]
         if self.versions:
             parts.append("@" + ",".join(self.versions))
         for key, value in self.variants.items():
@@ -123,6 +135,10 @@ class Needs:
         return (self.root.name or "").lower()
 
     @property
+    def namespace(self) -> Optional[str]:
+        return self.root.namespace
+
+    @property
     def mpi(self) -> Optional[Requirement]:
         for dep in self.deps:
             if dep.name and dep.name.lower() in _MPI_NAMES | {"mpi"}:
@@ -140,6 +156,7 @@ class Needs:
         return {
             "query": self.query,
             "name": self.name,
+            "namespace": self.namespace,
             "versions": list(self.root.versions),
             "variants": dict(self.root.variants),
             "compiler": self.root.compiler,
@@ -194,10 +211,27 @@ def parse_requirement(text: str) -> Requirement:
             req.variants[key] = rest.lstrip("=")
         elif kind == "name":
             if req.name is None:
-                req.name = value
+                # as Spack's parser splits a fully qualified name: the last
+                # dotted part is the package, the rest its repo namespace
+                namespace, _, req.name = value.rpartition(".")
+                req.namespace = namespace or None
             else:
                 req.unparsed.append(value)
     return req
+
+
+def spec_root(query: str) -> Tuple[Optional[str], Optional[str]]:
+    """``(namespace, name)`` of a Spack query's root node (None where absent).
+
+    ``semba.semba-fdtd@1.0 ^hdf5`` is ``("semba", "semba-fdtd")``; ``zlib``
+    is ``(None, "zlib")``.
+    """
+    try:
+        text = " ".join(shlex.split(query))
+    except ValueError:
+        text = query
+    root = parse_requirement(text.split("^")[0])
+    return root.namespace, root.name
 
 
 def parse_needs(query: str, site_mpi: Optional[str] = None,
@@ -979,6 +1013,7 @@ def spack_copies(name: str, searched: List[str],
             copies.append({
                 "source": "spack",
                 "name": name,
+                "namespace": str(node.get("namespace") or "") or None,
                 "version": str(node.get("version") or "") or None,
                 "modules": [],
                 "prefix": prefix,
@@ -1055,6 +1090,7 @@ def graph_copies(name: str, searched: List[str], path: Optional[Path] = None
             "source": "resource_graph",
             "graph": str(graph_path),
             "name": name,
+            "namespace": str(item["namespace"]) if item.get("namespace") else None,
             "label": item.get("label"),
             "version": str(item.get("version")) if item.get("version") is not None else None,
             "modules": modules,
@@ -1101,6 +1137,8 @@ def find_site_copies(name: str, *, graph: Optional[Path] = None,
                 twin.setdefault("implies", {})["mpi"] = copy["implies"]["mpi"]
             twin["implies"].setdefault("depends_on", copy["implies"]["depends_on"])
             twin.setdefault("compiler", copy.get("compiler"))
+            if copy.get("namespace") and not twin.get("namespace"):
+                twin["namespace"] = copy["namespace"]
             continue
         found.append(copy)
     return found, searched
@@ -1113,21 +1151,50 @@ def find_site_copies(name: str, *, graph: Optional[Path] = None,
 
 def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
     """Whether ``copy`` fits ``needs``, and why (or why not)."""
+    fits, why, _ = assess(copy, needs)
+    return fits, why
+
+
+def assess(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str, bool]:
+    """:func:`evaluate`, plus whether every misfit was read from the copy itself.
+
+    The third value is True when the copy does not fit and each reason is a
+    known difference (another version, variant, hash, namespace or MPI);
+    False when it fits or anything could not be checked (an unknown
+    version or variants, a copy that does not load).
+    """
     bad: List[str] = []
     good: List[str] = []
+    unchecked: List[str] = []
+
+    def unknown(text: str) -> None:
+        bad.append(text)
+        unchecked.append(text)
+
     root = needs.root
+    if root.namespace:
+        have_ns = copy.get("namespace")
+        if not have_ns:
+            good.append(f"its recipe repo is not recorded (the query names {root.namespace})")
+        elif str(have_ns) == root.namespace:
+            good.append(f"it is built from the {root.namespace} repo the query names")
+        else:
+            bad.append(f"it is built from the {have_ns} repo, the query names "
+                       f"{root.namespace}.{needs.name}")
     if root.hash:
         have = _copy_hash(copy)
         if have and (have.startswith(root.hash)
                      or (len(have) >= 7 and root.hash.startswith(have))):
             good.append(f"it is the install /{root.hash[:7]} the package names")
+        elif have:
+            bad.append(f"it is /{have[:7]}, the package names the install /{root.hash[:7]}")
         else:
-            bad.append(f"it is {'/' + have[:7] if have else 'not a Spack install'}, "
-                       f"the package names the install /{root.hash[:7]}")
+            unknown(f"it is not a Spack install, the package names the install "
+                    f"/{root.hash[:7]}")
     if root.versions:
         spec = f"@{','.join(root.versions)}"
         if not copy.get("version"):
-            bad.append(f"its version is unknown, and the package needs {needs.name}{spec}")
+            unknown(f"its version is unknown, and the package needs {needs.name}{spec}")
         elif versions_satisfied(copy["version"], root.versions):
             good.append(f"version {copy['version']} satisfies {spec}")
         else:
@@ -1138,7 +1205,7 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
     for key, wanted in root.variants.items():
         need = (("+" if wanted else "~") + key) if isinstance(wanted, bool) else f"{key}={wanted}"
         if not isinstance(variants, Mapping):
-            bad.append(f"its variants can't be checked (the package needs {need})")
+            unknown(f"its variants can't be checked (the package needs {need})")
             continue
         have = variants.get(key)
         if isinstance(wanted, bool):
@@ -1157,7 +1224,7 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
     if mpi_need is not None:
         wants_named = (mpi_need.name or "").lower() != "mpi"
         if not mpi:
-            bad.append(f"no MPI was found for it, and the package needs ^{mpi_need.text()}")
+            unknown(f"no MPI was found for it, and the package needs ^{mpi_need.text()}")
         elif wants_named and str(mpi.get("name")).lower() != str(mpi_need.name).lower():
             bad.append(f"it uses {mpi['name']}, the package needs ^{mpi_need.text()}")
         elif not versions_satisfied(mpi.get("version"), mpi_need.versions):
@@ -1181,7 +1248,7 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
         if dep is needs.mpi or not dep.name:
             continue
         if not isinstance(deps, list):
-            bad.append(f"its dependency ^{dep.text()} can't be checked")
+            unknown(f"its dependency ^{dep.text()} can't be checked")
             continue
         have = next((item for item in deps if _names_match(str(item.get("name")), dep.name)),
                     None)
@@ -1191,13 +1258,13 @@ def evaluate(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str]:
             bad.append(f"it has {dep.name}@{have.get('version')}, the package needs "
                        f"^{dep.text()}")
     if root.unparsed:
-        bad.append(f"part of the query can't be checked: {' '.join(root.unparsed)}")
+        unknown(f"part of the query can't be checked: {' '.join(root.unparsed)}")
     if not copy.get("loadable", True):
-        bad.append(f"it does not load: {copy['load_error']}" if copy.get("load_error")
-                   else "its module did not load in a login shell")
+        unknown(f"it does not load: {copy['load_error']}" if copy.get("load_error")
+                else "its module did not load in a login shell")
     if bad:
-        return False, "; ".join(bad)
-    return True, "; ".join(good)
+        return False, "; ".join(bad), not unchecked
+    return True, "; ".join(good), False
 
 
 _SOURCE_RANK = {"resource_graph": 0, "module": 1, "spack": 2}
@@ -1254,7 +1321,7 @@ def candidates_for(copies: Sequence[Mapping[str, Any]], needs: Needs,
             "does": _does(copy),
         }
         for key in ("modulepath", "module_dir", "spack_root", "spack_hash", "spack", "graph",
-                    "basis", "compiler", "flavor", "module_file", "identity"):
+                    "basis", "compiler", "flavor", "module_file", "identity", "namespace"):
             if copy.get(key) is not None:
                 candidate[key] = copy[key]
         candidates.append(candidate)
@@ -1347,6 +1414,67 @@ def none_fact(package: str, needs: Needs, searched: Sequence[str],
     return fact
 
 
+def _variants_text(variants: Any) -> str:
+    if not isinstance(variants, Mapping) or not variants:
+        return ""
+    parts = []
+    for key, value in sorted(variants.items()):
+        if isinstance(value, bool):
+            parts.append(("+" if value else "~") + str(key))
+        elif isinstance(value, list):
+            parts.append(f"{key}={','.join(str(item) for item in value)}")
+        else:
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+def all_mismatched(copies: Sequence[Mapping[str, Any]], needs: Needs) -> bool:
+    """Whether every copy is known to be another build than the query asks."""
+    return bool(copies) and all(assess(copy, needs)[2] for copy in copies)
+
+
+def mismatch_fact(package: str, needs: Needs, copies: Sequence[Mapping[str, Any]],
+                  searched: Sequence[str], pkg_ids: Sequence[str]) -> Dict[str, Any]:
+    """The ``site_copy_mismatch`` fact: the site has ``package``, not the build asked.
+
+    Every copy found is known to differ from the query (another variant,
+    version, hash, repo or MPI, read from the copy itself), so nothing is
+    asked: the fact names each copy (its variants and hash) and why it is
+    not the one asked for, and Spack builds the query.
+    """
+    query = " ".join(shlex.split(needs.query))
+    installed = []
+    for copy in copies:
+        _, why, _ = assess(copy, needs)
+        variants = _variants_text(copy.get("variants"))
+        installed.append({
+            "label": _label(copy), "source": copy["source"], "version": copy.get("version"),
+            "namespace": copy.get("namespace"), "spack_hash": copy.get("spack_hash"),
+            "spack_root": copy.get("spack_root"), "modules": list(copy.get("modules") or []),
+            "variants": (dict(copy["variants"]) if isinstance(copy.get("variants"), Mapping)
+                         else None),
+            "why": why,
+            "text": f"{_label(copy)}{' with ' + variants if variants else ''}: {why}",
+        })
+    count = len(installed)
+    fact = make_issue(
+        kind=MISMATCH_KIND, package=package, subject=SUBJECT, scope="package",
+        question=(f"The site has {count} cop{'y' if count == 1 else 'ies'} of {package}, "
+                  f"but not the one asked for: "
+                  + "; ".join(item["text"] for item in installed)
+                  + f". {query} is not installed here; JARVIS installs it with Spack."),
+        detail=" | ".join(searched),
+        evidence=list(searched),
+        answerable=False,
+        identity_keys=[str(item["spack_hash"] or item["label"]) for item in installed]
+        + [f"needs:{needs.key()}"],
+    )
+    fact.update(schema_site_copies=SCHEMA, fact=True, spec_name=package,
+                query=needs.query, needs=needs.to_dict(), pkg_ids=list(pkg_ids),
+                installed=installed, searched=list(searched), method="spack")
+    return fact
+
+
 # ---------------------------------------------------------------------------
 # Resolution (called by Installer.install_all before the Spack group plans)
 # ---------------------------------------------------------------------------
@@ -1423,12 +1551,47 @@ def forget_choices(ppl, forgotten: Sequence[Mapping[str, Any]]) -> List[str]:
     return reset
 
 
-def _recorded(decisions: Decisions, package: str, needs: Needs) -> Optional[Dict[str, Any]]:
-    for entry in decisions.package_entries(package):
-        if entry.get("kind") == KIND and entry.get("needs") == needs.key():
-            if entry["constraint"] == SPACK_BUILD or isinstance(entry.get("site"), Mapping):
-                return entry
+def _recorded(decisions: Decisions, package: str, needs: Needs,
+              legacy: Optional[str] = None, context=None) -> Optional[Dict[str, Any]]:
+    """The recorded answer for ``needs``; one filed under ``legacy`` is moved to ``package``.
+
+    ``legacy`` is the name an earlier JARVIS filed a namespaced query's
+    answers under (its repo namespace, :func:`~jarvis_cd.core.install_placement.legacy_spec_name`).
+    The answer's ``needs`` key is the whole query, so it is this package's; it
+    is re-filed under the package name (``--forget <package>`` then forgets it)
+    and the move is logged.
+    """
+    for name in (package, legacy):
+        if not name:
+            continue
+        for entry in decisions.package_entries(name):
+            if entry.get("kind") == KIND and entry.get("needs") == needs.key():
+                if entry["constraint"] == SPACK_BUILD or isinstance(entry.get("site"), Mapping):
+                    if name != package:
+                        _refile(decisions, name, package, entry, context)
+                    return entry
     return None
+
+
+def _refile(decisions: Decisions, legacy: str, package: str, entry: Mapping[str, Any],
+            context=None) -> None:
+    with decisions.locked():
+        old = decisions.data["packages"].get(legacy, []) or []
+        kept = [item for item in old if not (
+            isinstance(item, Mapping) and item.get("kind") == KIND
+            and item.get("needs") == entry.get("needs"))]
+        if kept:
+            decisions.data["packages"][legacy] = kept
+        else:
+            decisions.data["packages"].pop(legacy, None)
+        decisions.data["packages"].setdefault(package, []).append(
+            {**dict(entry), "refiled_from": legacy})
+        decisions.save()
+    log = getattr(context, "log", None)
+    if callable(log):
+        log(f"[{_utc_now()}] site copies: the answer {entry.get('issue_id')} recorded "
+            f"under {legacy!r} (the repo namespace an earlier JARVIS took for the package "
+            f"name) is now filed under {package!r} in {decisions.path}\n")
 
 
 def pkg_key(pkg_def: Mapping[str, Any]) -> str:
@@ -1522,7 +1685,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
     not asked about, and the package stays on the Spack path.
     """
     from jarvis_cd.core.installer import own_build_hashes, plan_only_active
-    from jarvis_cd.core.install_placement import spec_name
+    from jarvis_cd.core.install_placement import legacy_spec_name, spec_name
 
     summary: Dict[str, Any] = {"schema_version": SCHEMA, "packages": {}, "facts": [],
                                "held": []}
@@ -1543,7 +1706,8 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
     for (package, query), pkg_defs in groups.items():
         pkg_ids = [pkg_key(p) for p in pkg_defs]
         needs = _needs(query, site_mpi_entry)
-        recorded = _recorded(decisions, package, needs)
+        legacy = legacy_spec_name(pkg_defs[0])
+        recorded = _recorded(decisions, package, needs, legacy, context)
         if recorded is not None:
             context.note_decision(recorded, recorded, source="decisions_file",
                                   path=decisions.path, package=package)
@@ -1601,9 +1765,25 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
                     "status": "none_found", "spec_name": package, "fact": fact["issue_id"]}
             context.log(f"[{_utc_now()}] site copies: {fact['question']}\n")
             continue
+        if all_mismatched(copies, needs):
+            # the site has the package, each copy known to be another build:
+            # a fact, not a question, and the Spack path builds the query
+            fact = mismatch_fact(package, needs, copies, searched, pkg_ids)
+            summary["facts"].append(fact)
+            facts = getattr(context, "site_copy_facts", None)
+            for pkg_id in pkg_ids:
+                if isinstance(facts, dict):
+                    facts[pkg_id] = fact["question"]
+                summary["packages"][pkg_id] = {
+                    "status": "mismatch", "spec_name": package, "fact": fact["issue_id"],
+                    "installed": [item["label"] for item in fact["installed"]]}
+            context.log(f"[{_utc_now()}] site copies: {fact['question']}\n")
+            continue
         issue = site_copy_issue(package, needs, copies, searched, pkg_ids,
                                 context.decisions_path)
-        for entry in decisions.package_entries(package):
+        previous = [entry for name in (package, legacy) if name
+                    for entry in decisions.package_entries(name)]
+        for entry in previous:
             if entry.get("kind") == KIND and entry.get("constraint"):
                 issue["supersedes"] = entry.get("issue_id")
                 issue["previous_answer"] = entry.get("constraint")
