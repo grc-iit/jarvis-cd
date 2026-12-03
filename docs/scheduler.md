@@ -511,7 +511,12 @@ pipeline returned, so a package should check its `Exec` return codes.
 **stop** is the graceful path for services such as pvserver. It writes
 `metadata.stop_request`, then the execution's `stop-request` file (the
 recorded command is `["jarvis-stop-request", <path>]`). The entry polls that
-file every second. A job that already ended is reported as ended. A job that
+file every second by listing the execution directory, not by `stat`ing the
+file: the file is usually written on another host, and an NFS client answers
+`stat` of a missing name from its negative-lookup cache for up to `acdirmax`
+(60 s by default), while opening the directory makes it revalidate. The job
+logs `JARVIS: stop request written <requested_at>, seen <time>` when it picks
+the request up. A job that already ended is reported as ended. A job that
 is still pending picks the request up as soon as it starts and stops at once.
 With `+wait`, the command polls the record until it is terminal or
 `--timeout` expires.
