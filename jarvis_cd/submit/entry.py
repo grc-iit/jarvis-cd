@@ -13,11 +13,13 @@ It finalizes the execution record and writes the return code to
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -40,6 +42,10 @@ def allocation_hosts(nodefile: Optional[str], suffix: str = "") -> List[str]:
         if host and host not in hosts:
             hosts.append(host)
     return [host + suffix for host in hosts] or ["localhost"]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class _Termination:
@@ -114,6 +120,29 @@ class Entry:
         self.stop_file = self.work_dir / STOP_REQUEST_NAME
         snapshot = Path(arguments.snapshot_dir) if arguments.snapshot_dir else None
         self.root = snapshot.parent if snapshot is not None else None
+
+    def stop_requested(self) -> bool:
+        """Whether the stop-request file exists, as the filesystem's server sees it.
+
+        The file is usually written on another host (the login node). An NFS
+        client answers ``stat`` of a missing name from its negative-lookup
+        cache until its cached attributes of the directory expire (acdirmin
+        to acdirmax, 30 to 60 s by default), so ``exists()`` lags the write.
+        Opening the directory makes the client revalidate it (close-to-open),
+        and the listing then read is current.
+        """
+        try:
+            with os.scandir(self.work_dir) as entries:
+                return any(entry.name == STOP_REQUEST_NAME for entry in entries)
+        except OSError:
+            return self.stop_file.exists()
+
+    def _stop_requested_at(self) -> str:
+        try:
+            stamp = json.loads(self.stop_file.read_text(encoding="utf-8")).get("requested_at")
+        except (OSError, ValueError, AttributeError):
+            stamp = None
+        return str(stamp or "at an unknown time")
 
     def _record_termination(self, phase: str, signal_name: Optional[str] = None,
                             stop_return_code: Optional[int] = None,
@@ -206,6 +235,9 @@ class Entry:
         if reason is None:
             reason = "stop_request" if by_file else "scheduler"
         print(f"JARVIS: termination reason={reason}", flush=True)
+        if by_file:
+            print(f"JARVIS: stop request written {self._stop_requested_at()}, "
+                  f"seen {_utc_now()}", flush=True)
         stop_rc: Optional[int] = None
         stop_wait: Optional[int] = None
         ended_on_its_own = False
@@ -271,7 +303,7 @@ class Entry:
                 code: Optional[int] = child.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 code = None
-            by_file = code is None and self.stop_file.exists()
+            by_file = code is None and self.stop_requested()
             # A scheduler TERM reaches the child too, and it can exit first;
             # the termination is still recorded, not the child's own code.
             if termination.signal_name or by_file:
