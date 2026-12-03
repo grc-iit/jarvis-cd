@@ -173,7 +173,8 @@ class Installer(ABC):
                 grouped = {m: pkgs for m, pkgs in grouped.items() if m != "spack"}
         site_summary: Optional[Dict[str, Any]] = None
         needs_site_search = any(site_copies.needs_search(ppl, pkg_def)
-                                for pkg_def in grouped.get("spack") or [])
+                                for method in ("spack", "site")
+                                for pkg_def in grouped.get(method) or [])
         if needs_site_search or grouped.get("site"):
             # Before Spack plans a build: does the site already have the package?
             # And does each chosen site copy load here?
@@ -186,7 +187,8 @@ class Installer(ABC):
                                 if needs_site_search else
                                 {"schema_version": site_copies.SCHEMA, "packages": {},
                                  "facts": [], "held": []})
-                verified = site_copies.verify_site_choices(ppl, context)
+                verified = site_copies.verify_site_choices(ppl, context,
+                                                           skip=site_summary["held"])
             except BaseException:
                 if owns_context:
                     context.close()

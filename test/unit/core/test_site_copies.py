@@ -663,6 +663,62 @@ class TestResolution(_Case):
         report = cast(Any, caught.exception).report
         self.assertEqual(report['site_copies']['held'], ['bench'])
 
+    def site_asking(self, query):
+        package = spack_pkg(query)
+        package['config']['install_method'] = 'site'
+        return package
+
+    def test_a_site_package_with_no_copy_chosen_is_asked_which_copy(self):
+        ppl = FakePipeline(self.jarvis, [self.site_asking('ior@3.3')])
+        with mock.patch.object(sc, '_login', side_effect=fake_login()), \
+                mock.patch.object(sc, '_run_spack', side_effect=fake_spack()), \
+                mock.patch.object(sc, 'site_spack_roots', return_value=SITE_SPACK), \
+                mock.patch.object(sc, 'load_env_delta',
+                                  side_effect=AssertionError('no copy is loaded unchosen')):
+            with self.assertRaises(InstallDecisionNeeded) as caught:
+                Installer.install_all(ppl, mode='check', context=self.context())
+        issue = caught.exception.issues[0]
+        self.assertEqual((issue['kind'], issue['answerable']), ('site_copy', True))
+        self.assertTrue(issue['question'].startswith(
+            'bench asks to use the site\'s own copy of ior (install_method: site), '
+            'but no copy is chosen for it yet.'))
+        self.assertEqual(cast(Any, caught.exception).report['site_copies']['held'], ['bench'])
+
+        ppl = FakePipeline(self.jarvis, [self.site_asking('ior@3.3')])
+        self.resolve(ppl, self.context({issue['issue_id']: {'constraint': 'spack'}}))
+        config = ppl.packages[0]['config']
+        self.assertEqual((config['install_method'],
+                          config['install_site_choice']['previous_method']), ('spack', 'site'))
+
+    def test_a_site_package_takes_the_recorded_copy_without_a_search(self):
+        first = self.context()
+        self.resolve(FakePipeline(self.jarvis, [self.site_asking('ior@3.3')]), first)
+        issue_id = first.issues[0]['issue_id']
+        self.resolve(FakePipeline(self.jarvis, [self.site_asking('ior@3.3')]),
+                     self.context({issue_id: {'constraint': 'site-1'}}))
+
+        def no_search(*_args, **_kwargs):
+            raise AssertionError('a recorded answer must not search again')
+
+        ppl = FakePipeline(self.jarvis, [self.site_asking('ior@3.3')])
+        summary = self.resolve(ppl, self.context(), login=no_search, spack=no_search)
+        self.assertEqual(summary['packages']['bench']['status'], 'recorded')
+        config = ppl.packages[0]['config']
+        self.assertEqual(config['install_method'], 'site')
+        self.assertEqual(config['install_site']['modules'],
+                         ['openmpi/5.0.5-x2kvx5l', 'ior/3.3.0-fihmxeb'])
+
+    def test_a_site_package_with_nothing_found_is_asked_to_build_with_spack(self):
+        ppl = FakePipeline(self.jarvis, [self.site_asking('lammps')])
+        context = self.context()
+        summary = self.resolve(ppl, context, fake_login(avail='', spider=''),
+                               fake_spack(found=False))
+        self.assertEqual((summary['held'], summary['facts']), (['bench'], []))
+        issue = context.issues[0]
+        self.assertEqual([c['id'] for c in issue['candidates']], ['spack_build'])
+        self.assertIn('no copy is chosen for it, and none was found', issue['question'])
+        self.assertTrue(issue['question'].endswith('Build lammps with Spack instead?'))
+
 
 def env0(env):
     return ''.join(f'{key}={value}\0' for key, value in env.items())
