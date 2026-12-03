@@ -36,6 +36,12 @@ variants and hash and why it is not the one asked for, and the Spack path
 builds the query. A copy whose fit can't be read (a module's variants) keeps
 the question.
 
+A package that asks for ``install_method: site`` itself, with an
+``install_query`` but no copy chosen (no ``install_modules`` or
+``install_site``), is chosen for the same way: the recorded answer, else
+the search and the ``site_copy`` question, asked even when no copy fits
+or none is found (then building the query with Spack is the one option).
+
 Each site Spack is probed first (:mod:`jarvis_cd.core.spack_health`): one
 that is broken apart from any package is returned as its ``failure``
 record, and nothing from it is offered.
@@ -1358,20 +1364,39 @@ def candidates_for(copies: Sequence[Mapping[str, Any]], needs: Needs,
 
 def site_copy_issue(package: str, needs: Needs, copies: Sequence[Mapping[str, Any]],
                     searched: Sequence[str], pkg_ids: Sequence[str],
-                    decisions_path: Optional[Path] = None) -> Dict[str, Any]:
-    """The answerable ``site_copy`` question for ``package`` (a Spack name)."""
+                    decisions_path: Optional[Path] = None, *,
+                    asked_site: bool = False) -> Dict[str, Any]:
+    """The answerable ``site_copy`` question for ``package`` (a Spack name).
+
+    ``asked_site``: the package asks for ``install_method: site`` with no
+    copy chosen, so it is asked even when no copy was found (then building
+    with Spack is the one option).
+    """
     candidates, recommended, reason = candidates_for(copies, needs)
     labels = "; ".join(c["label"] for c in candidates if c["id"] != "spack_build")
     pick = next(c for c in candidates if c["id"] == recommended)
     count = len(candidates) - 1
+    query = " ".join(shlex.split(needs.query))
+    if asked_site and not count:
+        question = (
+            f"{', '.join(pkg_ids)} asks to use the site's own copy of {package} "
+            f"(install_method: site), but no copy is chosen for it, and none was found "
+            f"(modules, site Spack and resource graph searched). Build {query} with "
+            f"Spack instead?"
+        )
+    else:
+        question = (
+            f"This site already has {count} cop{'y' if count == 1 else 'ies'} of "
+            f"{package}: {labels}. Use the site's copy, or build {query} with Spack? "
+            f"Recommended: {pick['label']} ({reason})."
+        )
+        if asked_site:
+            question = (f"{', '.join(pkg_ids)} asks to use the site's own copy of "
+                        f"{package} (install_method: site), but no copy is chosen for it "
+                        f"yet. " + question)
     issue = make_issue(
         kind=KIND, package=package, subject=SUBJECT, scope="package",
-        question=(
-            f"This site already has {count} cop{'y' if count == 1 else 'ies'} of "
-            f"{package}: {labels}. Use the site's copy, or build "
-            f"{' '.join(shlex.split(needs.query))} with Spack? Recommended: "
-            f"{pick['label']} ({reason})."
-        ),
+        question=question,
         candidates=candidates,
         evidence=list(searched),
         answerable=True,
@@ -1492,12 +1517,24 @@ def search_enabled(pkg_def: Mapping[str, Any]) -> bool:
     return not (value is False or str(value).strip().lower() in ("off", "false", "0", "no"))
 
 
+def unchosen_site(pkg_def: Mapping[str, Any]) -> bool:
+    """Whether ``pkg_def`` names no copy to load (no modules, no Spack hash)."""
+    site = site_of(pkg_def)
+    return not site.get("modules") and not site.get("spack_hash")
+
+
 def needs_search(ppl, pkg_def: Mapping[str, Any]) -> bool:
-    """A Spack package with a query, not yet resolved here, search on."""
+    """A package with a query, not yet resolved here, search on.
+
+    That is a Spack package, or a ``site`` package that has no copy chosen
+    yet: the search, the recorded answer and the question choose it the
+    same way.
+    """
     from jarvis_cd.core.installer import Installer
 
     config = _config(pkg_def)
-    if Installer._resolve_install_method(ppl, dict(pkg_def)) != "spack":
+    method = Installer._resolve_install_method(ppl, dict(pkg_def))
+    if method != SPACK_BUILD and not (method == METHOD and unchosen_site(pkg_def)):
         return False
     if not str(config.get("install_query") or config.get("install") or "").strip():
         return False
@@ -1515,18 +1552,18 @@ def _site_payload(candidate: Mapping[str, Any]) -> Dict[str, Any]:
 def apply_choice(pkg_def: Dict[str, Any], choice: str, site: Optional[Mapping[str, Any]],
                  why: str, issue_id: Optional[str]) -> None:
     config = pkg_def.setdefault("config", {})
-    previous = (config.get("install_site_choice") or {}).get("previous_method") \
-        or config.get("install_method")
-    if previous == METHOD:
-        previous = None
+    prior = config.get("install_site_choice")
+    # the method the package was written with; ``site`` when it asked for a copy
+    previous = (prior.get("previous_method") if isinstance(prior, Mapping)
+                else config.get("install_method"))
     config["install_site_choice"] = {"choice": choice, "why": why, "issue_id": issue_id,
                                      "previous_method": previous}
     if choice != SPACK_BUILD and site is not None:
         config["install_method"] = METHOD
         config["install_site"] = dict(site)
     elif config.get("install_method") == METHOD:
-        # a copy chosen earlier did not load: back to the Spack build
-        config["install_method"] = previous or SPACK_BUILD
+        # the Spack build was chosen, or a copy chosen earlier did not load
+        config["install_method"] = previous if previous not in (None, METHOD) else SPACK_BUILD
         config.pop("install_site", None)
 
 
@@ -1684,7 +1721,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
     install's record is JARVIS's own build (``status: own_build``): it is
     not asked about, and the package stays on the Spack path.
     """
-    from jarvis_cd.core.installer import own_build_hashes, plan_only_active
+    from jarvis_cd.core.installer import Installer, own_build_hashes, plan_only_active
     from jarvis_cd.core.install_placement import legacy_spec_name, spec_name
 
     summary: Dict[str, Any] = {"schema_version": SCHEMA, "packages": {}, "facts": [],
@@ -1705,6 +1742,9 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
     searches: Dict[str, Tuple[List[Dict[str, Any]], List[str], List[str]]] = {}
     for (package, query), pkg_defs in groups.items():
         pkg_ids = [pkg_key(p) for p in pkg_defs]
+        # a ``site`` package needs a copy chosen: it is asked even when Spack would build
+        asked_site = any(Installer._resolve_install_method(ppl, dict(p)) == METHOD
+                         for p in pkg_defs)
         needs = _needs(query, site_mpi_entry)
         legacy = legacy_spec_name(pkg_defs[0])
         recorded = _recorded(decisions, package, needs, legacy, context)
@@ -1733,7 +1773,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
         copies, searched, blocked = searches[package]
         own = [(copy, where) for copy in copies
                for where in [_own_build(copy, own_hashes)] if where]
-        if own:
+        if own and not asked_site:
             # JARVIS built (or locked) this install for the pipeline: it is the
             # Spack path's own result, not a copy the site offers
             copy, where = own[0]
@@ -1753,7 +1793,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
                     "status": "failed", "spec_name": package, "blocked_by": "spack_health",
                     "issues": list(blocked)}
             continue
-        if not copies:
+        if not copies and not asked_site:
             fact = none_fact(package, needs, searched, pkg_ids)
             summary["facts"].append(fact)
             facts = getattr(context, "site_copy_facts", None)
@@ -1765,7 +1805,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
                     "status": "none_found", "spec_name": package, "fact": fact["issue_id"]}
             context.log(f"[{_utc_now()}] site copies: {fact['question']}\n")
             continue
-        if all_mismatched(copies, needs):
+        if not asked_site and all_mismatched(copies, needs):
             # the site has the package, each copy known to be another build:
             # a fact, not a question, and the Spack path builds the query
             fact = mismatch_fact(package, needs, copies, searched, pkg_ids)
@@ -1780,7 +1820,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
             context.log(f"[{_utc_now()}] site copies: {fact['question']}\n")
             continue
         issue = site_copy_issue(package, needs, copies, searched, pkg_ids,
-                                context.decisions_path)
+                                context.decisions_path, asked_site=asked_site)
         previous = [entry for name in (package, legacy) if name
                     for entry in decisions.package_entries(name)]
         for entry in previous:
@@ -1872,7 +1912,11 @@ def load_env_delta(site: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], D
                                  registered_namespaces(executable, root))
     if not modules and not spack_hash:
         return None, {"command": None, "exit_code": None, "output": "",
-                      "error": "the site copy names no modules and no site Spack install"}
+                      "error": ("no site copy is chosen for this package, so there is "
+                                "nothing to load: install_method site loads the copy its "
+                                "install_modules name, or the one chosen when JARVIS "
+                                "searches the site for its install_query and asks which "
+                                "copy to use (or whether to build it with Spack)")}
     load_args = spack_load_args(scope, spack_hash) if spack_hash else []
     # what the load runs, as a person would type it
     shown = " && ".join(
@@ -1975,13 +2019,14 @@ def load_site(site: Mapping[str, Any], context, packages: Sequence[str] = ()
     return None, issue
 
 
-def verify_site_choices(ppl, context) -> Dict[str, Any]:
+def verify_site_choices(ppl, context, skip: Sequence[str] = ()) -> Dict[str, Any]:
     """Load each ``site`` package's copy once, before anything is installed.
 
     A copy that loads is cached for :func:`site_run`. One that does not is
     the ``failure`` record of that load; the package is held (not planned
     with Spack either) and the recorded choice stays until it is forgotten
-    (``jarvis ppl install --forget``). Returns ``{"packages", "held",
+    (``jarvis ppl install --forget``). ``skip`` names packages already held
+    (their copy is still being asked about). Returns ``{"packages", "held",
     "resolved"}``.
     """
     from jarvis_cd.core.installer import Installer, plan_only_active
@@ -1992,6 +2037,8 @@ def verify_site_choices(ppl, context) -> Dict[str, Any]:
     loads = _site_loads(context)
     for pkg_def in list(getattr(ppl, "packages", []) or []):
         key = pkg_key(pkg_def)
+        if key in skip:
+            continue
         if Installer._resolve_install_method(ppl, dict(pkg_def)) != METHOD:
             continue
         site = site_of(pkg_def)
