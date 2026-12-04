@@ -90,7 +90,7 @@ def mpi_flavour(name: Optional[str]) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------
-# The answer store, in JARVIS's site home (next to JARVIS's own graph)
+# The answer store, in JARVIS's site home (beside <site home>/resource_graph.yaml)
 # --------------------------------------------------------------------------
 
 
@@ -98,12 +98,31 @@ def site_facts_dir(resource_graph_file: Path) -> Path:
     return Path(resource_graph_file).expanduser().resolve().parent / "site-facts"
 
 
+def store_graph_file(jarvis: Any = None) -> Path:
+    """The graph path whose directory holds the answer store: the site home's.
+
+    Never the site's graph: its directory is the cluster's. ``jarvis`` (a
+    :class:`~jarvis_cd.core.config.Jarvis`) names it as ``home_graph_file``;
+    without one it comes from :mod:`jarvis_cd.util.site_state`.
+    """
+    if jarvis is not None:
+        home = getattr(jarvis, "home_graph_file", None)
+        return Path(home if home is not None else jarvis.resource_graph_file)
+    from jarvis_cd.util import site_state
+
+    try:
+        return site_state.home_graph_file()
+    except ValueError:
+        return site_state.site_home() / site_state.GRAPH_NAME
+
+
 class SiteFactStore:
     """``answers.yaml`` (confirmed answers) and ``asked/`` (raised issues).
 
-    ``resource_graph_file`` is JARVIS's own graph; the store sits beside it.
-    Answers the site publishes beside its graph (``JARVIS_RESOURCE_GRAPH``)
-    are read too, JARVIS's own winning; they are never written.
+    ``resource_graph_file`` is ``<site home>/resource_graph.yaml``
+    (:func:`store_graph_file`); the store sits beside it. Answers the site
+    publishes beside its graph (``JARVIS_RESOURCE_GRAPH``) are read too,
+    the site home's winning; they are never written.
     """
 
     def __init__(self, resource_graph_file: Path):
@@ -130,7 +149,7 @@ class SiteFactStore:
             yield
 
     def answers(self) -> Dict[str, Dict[str, Any]]:
-        """JARVIS's own answers over the ones the site publishes."""
+        """The site home's answers over the ones the site publishes."""
         published = self._read_answers(self.published_answers_path)
         for entry in published.values():
             if isinstance(entry, dict):
@@ -801,8 +820,7 @@ def answer_site_fact(
     ``manager`` is the :class:`ResourceGraphManager` of the active graph.
     ``value`` is ``"accept"`` or ``{"data": ..., "control": ...}``.
     """
-    graph_file = Path(manager.jarvis.resource_graph_file)
-    store = SiteFactStore(graph_file)
+    store = SiteFactStore(store_graph_file(manager.jarvis))
     if not reason or not str(reason).strip():
         raise _refuse("site_fact_answer_invalid", "an answer needs --reason (kept as "
                       "provenance)", issue_id=issue_id)
@@ -884,7 +902,7 @@ def answer_site_facts_file(manager: Any, path: Path, *, set_by: Optional[str] = 
             proposed_by=answer.get("proposed_by") or proposed_by,
         )["recorded"])
     return {"schema_version": ANSWER_SCHEMA, "recorded": recorded,
-            "answers_path": str(SiteFactStore(manager.jarvis.resource_graph_file).answers_path),
+            "answers_path": str(SiteFactStore(store_graph_file(manager.jarvis)).answers_path),
             "net": manager.net_report()}
 
 
@@ -897,7 +915,7 @@ def show_site_facts(manager: Any, *, nodes: Optional[int] = None,
     reports name-sensitive cases as advisory.
     """
     net = manager.resource_graph.net
-    graph_file = Path(manager.jarvis.resource_graph_file)
+    graph_file = store_graph_file(manager.jarvis)
     if not net:
         return {"schema_version": SITE_FACTS_SCHEMA, "stage": "check",
                 "answers_path": str(SiteFactStore(graph_file).answers_path),
@@ -914,7 +932,7 @@ def show_site_facts(manager: Any, *, nodes: Optional[int] = None,
 
 def forget_site_fact(manager: Any, fact: str) -> Dict[str, Any]:
     """``rg facts forget``: drop a recorded answer so JARVIS asks again."""
-    store = SiteFactStore(Path(manager.jarvis.resource_graph_file))
+    store = SiteFactStore(store_graph_file(manager.jarvis))
     removed = store.forget(fact)
     if removed is None and fact in store.published_answers():
         raise _refuse("site_fact_published", f"the answer for {fact!r} is the one the "
@@ -1042,7 +1060,7 @@ def pipeline_site_facts(ppl: Any, *, launch_nodes: Optional[int]) -> Optional[Di
     """
     if launch_nodes is None or launch_nodes <= 1:
         return None
-    from jarvis_cd.util.network import active_graph_file, net_section_status, network_disabled
+    from jarvis_cd.util.network import net_section_status, network_disabled
 
     if network_disabled(getattr(ppl, "env", None), os.environ):
         return None
@@ -1053,13 +1071,13 @@ def pipeline_site_facts(ppl: Any, *, launch_nodes: Optional[int]) -> Optional[Di
     net = net_status["net"]
     plan = _net_plan(net, launch_nodes, form=net_status["form"])
     if not net:
-        graph_file = active_graph_file()
+        graph_file = store_graph_file()
         return {"schema_version": SITE_FACTS_SCHEMA, "stage": "check",
                 "answers_path": str(SiteFactStore(graph_file).answers_path),
                 "issues": [_net_not_collected_issue(launch_nodes, flavour, plan, net_status)],
                 "confirmed": [], "resolved_by_override": [], "blocking": False,
                 "net_present": False, "net_form": net_status["form"], "net_plan": plan}
-    report = site_fact_report(active_graph_file(), net, flavour=flavour,
+    report = site_fact_report(store_graph_file(), net, flavour=flavour,
                               launch_nodes=launch_nodes, stage="check")
     report["net_present"] = True
     report["net_plan"] = plan
@@ -1076,12 +1094,10 @@ def launch_site_facts(flavour: str, net: Optional[Dict[str, Any]],
     """
     if not net or not record:
         return None
-    from jarvis_cd.util.network import active_graph_file
-
     hosts_check = dict(record.get("hosts_not_in_graph_check") or {"severity": "info", "hosts": []})
     hosts_check["withheld"] = list(record.get("withheld") or [])
     return site_fact_report(
-        active_graph_file(), net, flavour=mpi_flavour(flavour),
+        store_graph_file(), net, flavour=mpi_flavour(flavour),
         launch_nodes=len(record.get("hosts") or []),
         hosts_check=hosts_check,
         stage="launch_collected" if collected else "launch",

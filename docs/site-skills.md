@@ -46,7 +46,7 @@ jarvis rg skill show ares-mpi
 
 | Field | Meaning |
 |-------|---------|
-| `graph` | JARVIS's own graph file |
+| `graph` | the site home's `resource_graph.yaml` path, which places the skills directory beside it (the graph JARVIS reads only when no site graph is named) |
 | `site_graph` | `true` when `JARVIS_RESOURCE_GRAPH` names a site graph |
 | `site_graph_file` | the site's graph (read-only), or `null` |
 | `directory` | JARVIS's skills directory (the one `set` and `rm` write) |

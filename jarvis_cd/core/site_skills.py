@@ -2,15 +2,15 @@
 
 A skill is one Markdown document about the site (how its queues, MPI or
 filesystems behave). JARVIS keeps the skills it is given in its site home,
-beside its own graph, so every JARVIS root that shares the home shares them:
+so every JARVIS root that shares the home shares them:
 
 ``<site home>/skills/<name>.md``   the document
 ``<site home>/skills/index.json``  ``jarvis.site-skills.v1``
 
 When ``JARVIS_RESOURCE_GRAPH`` names a graph the site publishes, skills the
 site publishes beside it (``<dir of that graph>/skills``, same layout) are
-read too, with ``source: site``. JARVIS never writes there; a skill of
-JARVIS's own with the same name wins.
+read too, with ``source: site``. JARVIS never writes there; a skill in
+the site home with the same name wins.
 
 The index records each skill's description, sha256, size, when and by whom
 it was set. Writes are atomic and serialized by a flock on the index.
@@ -41,7 +41,7 @@ def _now() -> str:
 
 
 def skills_dir(resource_graph_file: Path) -> Path:
-    """``<dir of JARVIS's own graph>/skills``."""
+    """``<dir of resource_graph_file>/skills``; callers pass the site home's graph path."""
     return Path(resource_graph_file).expanduser().resolve().parent / "skills"
 
 
@@ -70,7 +70,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 
 class SiteSkills:
-    """The skills directory next to JARVIS's own graph, over the site's."""
+    """The skills directory in the site home, over the site's."""
 
     def __init__(self, resource_graph_file: Path, *, site: bool = False):
         from jarvis_cd.util.site_state import published_dir, site_graph_file

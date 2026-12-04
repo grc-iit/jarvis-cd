@@ -1048,8 +1048,8 @@ def graph_copies(name: str, searched: List[str], path: Optional[Path] = None
                  ) -> List[Dict[str, Any]]:
     """The copies of ``name`` the resource graph's ``software`` section lists.
 
-    Without ``path`` this is the effective graph (JARVIS's own over the
-    site's, :func:`jarvis_cd.util.site_state.effective_graph_status`), so a
+    Without ``path`` this is the one graph JARVIS reads
+    (:func:`jarvis_cd.util.site_state.effective_graph_status`), so a
     ``software`` section the site publishes is read.
     """
     from jarvis_cd.util.site_state import effective_graph_status, load_graph_file

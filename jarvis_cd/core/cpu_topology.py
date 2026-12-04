@@ -5,8 +5,10 @@ nodes) is the only topology that sizes anything: the submit plan's cores
 block, ``jarvis sched info`` and any caller that turns cores into a
 scheduler's CPUs. A graph without it is a typed unknown, with the reason and,
 as evidence only, what the scheduler's own configuration reports
-(``scheduler_reports``), so a person can confirm it into the graph. Scheduler
-configuration is never used for sizing.
+(``scheduler_reports``). That evidence is also recorded as a ``cpu``
+proposal from ``scheduler_config``, so a person can confirm it into the graph
+(``jarvis rg confirm cpu``); until then scheduler configuration is never used
+for sizing.
 """
 
 from typing import Any, Dict, List, Optional
@@ -18,9 +20,10 @@ FIELDS = ("sockets_per_node", "cores_per_socket", "threads_per_core",
 _GRAPH_KEYS = {"sockets_per_node": "sockets", "cores_per_socket": "cores_per_socket",
                "threads_per_core": "threads_per_core",
                "physical_cores_per_node": "physical_cores", "cpus_per_node": "cpus"}
-CONFIRM = "jarvis rg build"
+CONFIRM = "jarvis rg confirm cpu"
 EVIDENCE_NOTE = ("the scheduler's configuration, unconfirmed: never used for sizing; "
-                 f"confirm the nodes' topology into the resource graph ({CONFIRM})")
+                 f"it is recorded as a cpu proposal: confirm it into the resource graph "
+                 f"({CONFIRM}), or collect the nodes' own (jarvis rg build)")
 
 
 def _graph() -> "tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]":
@@ -29,12 +32,11 @@ def _graph() -> "tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]":
 
     try:
         jarvis = Jarvis.get_instance()
-        own = jarvis.resource_graph_file
-        site = getattr(jarvis, "site_graph_file", None)
+        path = jarvis.resource_graph_file
     except Exception as error:
         return None, None, f"JARVIS cannot name its resource graph: {error}"
-    name = str(site if site is not None else own)
-    if not own.exists() and (site is None or not site.exists()):
+    name = str(path)
+    if not path.exists():
         return name, None, f"there is no resource graph at {name}"
     try:
         loaded = jarvis.load_resource_graph()
@@ -62,7 +64,8 @@ def cpu_topology(partition: Optional[str] = None, *,
     every node. A graph that names no ``threads_per_core`` is unknown too.
     With ``evidence`` an unknown carries ``scheduler_reports``: the
     scheduler's configuration for ``partition`` (every partition when
-    ``None``), labelled unconfirmed and never used.
+    ``None``), labelled unconfirmed and never used; it is also recorded as
+    a ``cpu`` proposal (best effort), named by ``proposal``.
     """
     graph, cpu, unknown = _graph()
     found: Dict[str, Any] = {"schema_version": SCHEMA, "source": None, "graph": graph,
@@ -80,7 +83,61 @@ def cpu_topology(partition: Optional[str] = None, *,
             found["source"] = "resource_graph.cpu"
     if found["unknown"] is not None and evidence:
         found["scheduler_reports"] = scheduler_reports(partition)
+        proposal = _propose(cpu, found["scheduler_reports"])
+        if proposal is not None:
+            found["proposal"] = proposal
     return found
+
+
+def proposal_value(reports: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The scheduler's reports shaped like the graph's ``cpu`` section.
+
+    ``smallest`` holds each field's minimum over the reported partitions
+    (``cpus`` = physical cores times threads per core when both are known);
+    ``heterogeneous`` when the partitions differ or one of them does.
+    """
+    partitions = [item for item in reports.get("partitions") or [] if isinstance(item, dict)]
+    if not partitions:
+        return None
+    keys = {"sockets": "sockets_per_node", "cores_per_socket": "cores_per_socket",
+            "threads_per_core": "threads_per_core",
+            "physical_cores": "physical_cores_per_node"}
+    smallest: Dict[str, Any] = {}
+    for graph_key, report_key in keys.items():
+        known = [item[report_key] for item in partitions
+                 if _count(item.get(report_key)) is not None]
+        smallest[graph_key] = min(known) if known else None
+    cores, threads = smallest["physical_cores"], smallest["threads_per_core"]
+    smallest["cpus"] = cores * threads if cores and threads else None
+    shapes = {tuple(item.get(key) for key in keys.values()) for item in partitions}
+    heterogeneous = len(shapes) > 1 or any(item.get("heterogeneous") for item in partitions)
+    return {"smallest": {key: smallest[key] for key in
+                         ("physical_cores", "threads_per_core", "cpus", "sockets",
+                          "cores_per_socket")},
+            "heterogeneous": bool(heterogeneous)}
+
+
+def _propose(cpu: Optional[Dict[str, Any]],
+             reports: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Record the scheduler's reports as a ``cpu`` proposal; never raises."""
+    try:
+        if not reports:
+            return None
+        value = proposal_value(reports)
+        if value is None:
+            return None
+        from jarvis_cd.core import graph_proposals
+
+        path = graph_proposals.record(
+            "cpu", value, "scheduler_config",
+            why=graph_proposals.gap_reason("cpu", cpu, value),
+            reasons=["cpu_missing" if cpu is None else "cpu_threads_per_core_unknown"],
+            detail={"command": reports.get("command"),
+                    "partitions": reports.get("partitions")},
+        )
+        return str(path)
+    except Exception:
+        return None
 
 
 def scheduler_reports(partition: Optional[str] = None) -> Optional[Dict[str, Any]]:

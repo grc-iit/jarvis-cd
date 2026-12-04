@@ -227,8 +227,9 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
 
         report = ResourceGraphManager().net_report()
         document["net"] = {key: report.get(key) for key in
-                           ("graph", "site_graph", "present", "form", "effective", "override",
-                            "collected_at", "collected_in", "legacy", "error")}
+                           ("graph", "site_graph", "graph_status", "present", "form",
+                            "effective", "override", "collected_at", "collected_in",
+                            "legacy", "error")}
         issues.extend(report.get("issues") or [])
         # per-node topology a collector read on the nodes: the only topology source
         document["cpu"] = ResourceGraphManager().resource_graph.cpu
@@ -247,7 +248,7 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
         from jarvis_cd.core.site_skills import SiteSkills
 
         document["site_skills"] = SiteSkills(
-            jarvis.resource_graph_file,
+            getattr(jarvis, "home_graph_file", None) or jarvis.resource_graph_file,
             site=bool(getattr(jarvis, "resource_graph_is_site", False)),
         ).summary()
     except Exception as error:
