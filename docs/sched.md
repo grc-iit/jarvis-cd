@@ -73,8 +73,6 @@ with the same keys and meaning on every scheduler:
 | `cpus_per_node`, `memory_mb_per_node` | per-node resources. `cpus_per_node` counts what the scheduler hands out (Slurm CPUs are hardware threads) |
 | `gpus_per_node` | GPUs per node (Slurm: the `gpu` counts in `gres`) |
 | `gres` | Slurm's generic resources as `sinfo` prints them (Slurm only) |
-| `sockets_per_node`, `cores_per_socket`, `threads_per_core` | the node layout (`sinfo` `%X`, `%Y`, `%Z`) |
-| `physical_cores_per_node` | `sockets_per_node` × `cores_per_socket`: physical cores, without hyperthreads. Size one MPI rank per core from this, not from `cpus_per_node` |
 | `heterogeneous` | `true` when the nodes differ. The per-node fields then give the smallest node, so a job sized from them fits on any node counted |
 | `nodes_scope` | `partition` when the counts are this queue's own nodes; `scheduler` when the queue maps to no node set and the counts are every node the node command lists; `null` when the node read failed |
 | `nodes_unknown` | the node fields above that were not read: they are `null`, never `0` |
@@ -82,6 +80,18 @@ with the same keys and meaning on every scheduler:
 | `limits` | the per-job limits, with the same keys for every scheduler (see [Queue limits](#queue-limits)) |
 | `limits_unknown` | the `limits` keys the scheduler did not report |
 | `limits_source` | where the limits came from: `provider`, `command`, `fields` (each known key's native field) and, when the read failed, `error` (`command`, `exit_code`, `output`) |
+
+Partitions carry scheduler facts only, never the nodes' topology. The
+sockets, cores per socket and threads per core come from one place, the
+resource graph JARVIS places ranks from: `cpu_topology`
+(`jarvis.cpu-topology.v1`) gives its smallest node (`sockets_per_node`,
+`cores_per_socket`, `threads_per_core`, `physical_cores_per_node`,
+`cpus_per_node`, `heterogeneous`) with `source: resource_graph.cpu` and the
+`graph` it read. A graph without a `cpu` section, or one that names no
+`threads_per_core`, is unknown: `source` is `null`, `unknown` says why, and
+`scheduler_reports` carries what the scheduler's configuration says (Slurm
+`sinfo` `%X|%Y|%Z` per partition) with `confirmed: false`. That is evidence
+for a person to confirm into the graph (`jarvis rg build`), never a size.
 
 #### PBS, LSF and Flux queues
 
@@ -103,8 +113,8 @@ The node fields come from each scheduler's own node command:
 | Scheduler | Command | Node state | CPUs, memory, GPUs | Queue's own nodes |
 |-----------|---------|------------|--------------------|-------------------|
 | PBS | `pbsnodes -a -F json`, else `pbsnodes -a` (Torque) | `state`: `free` is idle, unless the node has `jobs` or assigned CPUs; `job-busy`, `job-exclusive`, `job-sharing`, `resv-exclusive` are allocated; anything else (`down`, `offline`, `busy`, `stale`, `unknown`...) is other | `resources_available.ncpus`, `.mem`, `.ngpus` (Torque: `np`, `status` `physmem`, `gpus`). Vnodes sharing `resources_available.host` add up to one node | the nodes whose `queue` names it |
-| LSF | `bhosts -w`, `lshosts -w`, `lshosts -gpu -w` | `STATUS`: `ok` is idle, or allocated when `NJOBS` > 0; `closed_Full`, `closed_Excl`, `closed_cu_excl` are allocated; other `closed_*`, `unavail`, `unreach` are other | `lshosts` `ncpus`, `maxmem` (and `nprocs`, `ncores`, `nthreads` where printed); GPUs from `lshosts -gpu` | the hosts its `HOSTS` names, when it names only hosts |
-| Flux | `flux resource list -o "{state} {ranks} {queue}"` (older flux-core: without `{queue}`), `flux resource R` | per broker rank: `free` is idle, partly or wholly `allocated` is allocated, `down` (drained, offline) is other | cores and GPUs from `R` `R_lite` (`cpus_per_node` = `physical_cores_per_node` = cores). Flux tracks no memory: `memory_mb_per_node` is unknown | the ranks `{queue}` lists for it |
+| LSF | `bhosts -w`, `lshosts -w`, `lshosts -gpu -w` | `STATUS`: `ok` is idle, or allocated when `NJOBS` > 0; `closed_Full`, `closed_Excl`, `closed_cu_excl` are allocated; other `closed_*`, `unavail`, `unreach` are other | `lshosts` `ncpus`, `maxmem`; GPUs from `lshosts -gpu` | the hosts its `HOSTS` names, when it names only hosts |
+| Flux | `flux resource list -o "{state} {ranks} {queue}"` (older flux-core: without `{queue}`), `flux resource R` | per broker rank: `free` is idle, partly or wholly `allocated` is allocated, `down` (drained, offline) is other | cores and GPUs from `R` `R_lite` (`cpus_per_node` = cores). Flux tracks no memory: `memory_mb_per_node` is unknown | the ranks `{queue}` lists for it |
 
 A queue that maps to no node set gets the whole scheduler's nodes, with
 `nodes_scope: scheduler`, never an invented split. That covers a PBS routing

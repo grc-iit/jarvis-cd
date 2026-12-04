@@ -4,8 +4,9 @@ Submission, status and cancel go through PSI/J
 (:mod:`jarvis_cd.core.scheduler`). This module is the one place where
 scheduler-specific commands remain, all light and read-only except the move:
 
-* partitions: node state and shape with the same keys (:data:`NODE_KEYS`)
-  for every scheduler, from its node command (Slurm ``sinfo``, PBS
+* partitions: node state, CPUs, memory and GPUs with the same keys
+  (:data:`NODE_KEYS`) for every scheduler; never the nodes' topology, which
+  is the resource graph's (:mod:`jarvis_cd.core.cpu_topology`), from its node command (Slurm ``sinfo``, PBS
   ``pbsnodes -a``, LSF ``bhosts -w`` and ``lshosts -w``/``-gpu``, Flux
   ``flux resource list`` and ``R``). A key the command did not give is
   ``None`` and listed in ``nodes_unknown``, never ``0``; ``nodes_scope``
@@ -144,11 +145,15 @@ def _matching_line(stdout: str, native_id: str, field_count: int) -> Optional[Li
 
 
 def partition_facts(provider: str) -> List[Dict[str, Any]]:
-    """Every partition with availability, node counts, time limit and topology."""
+    """Every partition with availability, node counts, time limit, CPUs, memory and GPUs.
+
+    Scheduler facts only: the nodes' topology (sockets, cores, threads per
+    core) is the resource graph's (:mod:`jarvis_cd.core.cpu_topology`).
+    """
     if provider != "slurm":
         return []
     listing, _diagnostic = run_query(
-        ["sinfo", "--noheader", "--format=%P|%a|%F|%l|%c|%m|%G|%X|%Y|%Z"]
+        ["sinfo", "--noheader", "--format=%P|%a|%F|%l|%c|%m|%G"]
     )
 
     def count(text: str) -> Optional[int]:
@@ -184,10 +189,6 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
             "max_time": fields[3],
             "max_time_s": parse_slurm_duration(fields[3]),
             "cpus_per_node": None,
-            "sockets_per_node": None,
-            "cores_per_socket": None,
-            "threads_per_core": None,
-            "physical_cores_per_node": None,
             "memory_mb_per_node": None,
             "gpus_per_node": None,
             "gres": None,
@@ -207,14 +208,6 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
                 "memory_mb_per_node": count(fields[5]),
                 "gpus_per_node": gres_gpus(fields[6]),
             }
-            if len(fields) >= 10:
-                line["sockets_per_node"] = count(fields[7])
-                line["cores_per_socket"] = count(fields[8])
-                line["threads_per_core"] = count(fields[9])
-                if line["sockets_per_node"] and line["cores_per_socket"]:
-                    line["physical_cores_per_node"] = (
-                        line["sockets_per_node"] * line["cores_per_socket"]
-                    )
             for key, value in line.items():
                 if seen and entry[key] is not None and value != entry[key]:
                     entry["heterogeneous"] = True
@@ -233,12 +226,10 @@ def partition_facts(provider: str) -> List[Dict[str, Any]]:
     return list(merged.values())
 
 
-SINFO_COMMAND = "sinfo --noheader --format=%P|%a|%F|%l|%c|%m|%G|%X|%Y|%Z"
+SINFO_COMMAND = "sinfo --noheader --format=%P|%a|%F|%l|%c|%m|%G"
 SINFO_FIELDS = {
     "allocated_nodes": "%F", "idle_nodes": "%F", "other_nodes": "%F", "total_nodes": "%F",
     "cpus_per_node": "%c", "memory_mb_per_node": "%m", "gpus_per_node": "%G",
-    "sockets_per_node": "%X", "cores_per_socket": "%Y", "threads_per_core": "%Z",
-    "physical_cores_per_node": "%X*%Y",
 }
 
 
@@ -493,16 +484,15 @@ LIMIT_KEYS: Tuple[str, ...] = (
 ENTRY_KEYS: Tuple[str, ...] = (
     "partition", "default", "available", "allocated_nodes", "idle_nodes",
     "other_nodes", "total_nodes", "max_time", "max_time_s", "cpus_per_node",
-    "sockets_per_node", "cores_per_socket", "threads_per_core",
-    "physical_cores_per_node", "memory_mb_per_node", "gpus_per_node", "gres", "heterogeneous",
+    "memory_mb_per_node", "gpus_per_node", "gres", "heterogeneous",
 )
 
 #: the entry keys a node command fills, for every scheduler; one it did not
-#: give is ``None`` and listed in ``nodes_unknown``
+#: give is ``None`` and listed in ``nodes_unknown``. Scheduler facts only: the
+#: nodes' topology is the resource graph's (:mod:`jarvis_cd.core.cpu_topology`)
 NODE_KEYS: Tuple[str, ...] = (
     "allocated_nodes", "idle_nodes", "other_nodes", "total_nodes",
-    "cpus_per_node", "sockets_per_node", "cores_per_socket", "threads_per_core",
-    "physical_cores_per_node", "memory_mb_per_node", "gpus_per_node", "heterogeneous",
+    "cpus_per_node", "memory_mb_per_node", "gpus_per_node", "heterogeneous",
 )
 _SHAPE_KEYS = NODE_KEYS[4:-1]
 
@@ -1120,7 +1110,7 @@ def parse_bhosts(text: str) -> List[Node]:
 
 
 def parse_lshosts(text: str) -> Dict[str, Dict[str, Tuple[Any, str]]]:
-    """``lshosts -w``: per host its ncpus, maxmem and, where printed, nprocs/ncores/nthreads."""
+    """``lshosts -w``: per host its ncpus and maxmem."""
     header, rows = _table(text)
     shapes: Dict[str, Dict[str, Tuple[Any, str]]] = {}
     for row in rows if header[:1] == ["HOST_NAME"] else []:
@@ -1129,17 +1119,10 @@ def parse_lshosts(text: str) -> Dict[str, Dict[str, Tuple[Any, str]]]:
         for key, column, convert in (
             ("cpus_per_node", "ncpus", _int),
             ("memory_mb_per_node", "maxmem", lambda text: _size_mb(text, bare=None)),
-            ("sockets_per_node", "nprocs", _int),
-            ("cores_per_socket", "ncores", _int),
-            ("threads_per_core", "nthreads", _int),
         ):
             value = convert(values.get(column))
             if value is not None:
                 shape[key] = (value, f"lshosts {column}")
-        if "sockets_per_node" in shape and "cores_per_socket" in shape:
-            shape["physical_cores_per_node"] = (
-                shape["sockets_per_node"][0] * shape["cores_per_socket"][0],
-                "lshosts nprocs*ncores")
         shapes[row[0]] = shape
     return shapes
 
@@ -1333,8 +1316,8 @@ def parse_flux_r(text: str) -> Dict[int, Tuple[int, int]]:
 def flux_shape(nodes: List[Node]) -> Optional[Dict[str, Any]]:
     """Fill ranks' cores and GPUs from ``flux resource R``; its error if that failed.
 
-    Flux schedules cores (hwloc Cores), so ``cpus_per_node`` and
-    ``physical_cores_per_node`` are both the core count. Flux tracks no memory.
+    Flux schedules cores (hwloc Cores), so ``cpus_per_node`` is the core
+    count. Flux tracks no memory.
     """
     stdout, error = _query(["flux", "resource", "R"])
     if stdout is None:
@@ -1348,7 +1331,6 @@ def flux_shape(nodes: List[Node]) -> Optional[Dict[str, Any]]:
         shape = shapes.get(int(node["name"]))
         if shape is not None:
             for key, value, native in (("cpus_per_node", shape[0], "R_lite core"),
-                                       ("physical_cores_per_node", shape[0], "R_lite core"),
                                        ("gpus_per_node", shape[1], "R_lite gpu")):
                 node[key], node["fields"][key] = value, native
     return None

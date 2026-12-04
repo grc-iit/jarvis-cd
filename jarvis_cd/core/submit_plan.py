@@ -131,37 +131,31 @@ def _install_summary(ppl: Any, outcome: Optional[Mapping[str, Any]]) -> Dict[str
 
 
 def _partition_topology(spec: Mapping[str, Any]) -> Dict[str, Any]:
-    """The submit partition's node topology: sinfo, else the resource graph."""
-    from jarvis_cd.core.queues import partition_facts
+    """The submit partition's node topology, from the resource graph only.
 
-    fields = ("sockets_per_node", "cores_per_socket", "threads_per_core",
-              "physical_cores_per_node", "cpus_per_node", "heterogeneous")
+    The graph JARVIS places ranks from is the one source
+    (:func:`jarvis_cd.core.cpu_topology.cpu_topology`). Without its ``cpu``
+    section the topology is unknown: ``source`` is ``None``, ``unknown`` says
+    why, and ``scheduler_reports`` carries the scheduler's configuration as
+    unconfirmed evidence that sizes nothing.
+    """
+    from jarvis_cd.core.cpu_topology import cpu_topology
+
     wanted = spec.get("partition")
     try:
-        facts = partition_facts("slurm")
-    except Exception:
-        facts = []
-    for entry in facts:
-        if (entry.get("partition") == wanted if wanted else entry.get("default")):
-            if entry.get("physical_cores_per_node"):
-                return {"partition": entry.get("partition"), "source": "sinfo",
-                        **{key: entry.get(key) for key in fields}}
-    try:
-        from jarvis_cd.core.resource_graph import ResourceGraphManager
+        found = cpu_topology(str(wanted) if wanted else None)
+    except Exception as error:
+        found = {"source": None, "graph": None, "unknown": f"JARVIS could not read "
+                 f"the resource graph: {error}", "scheduler_reports": None}
+    topology = {"partition": wanted, **{key: found.get(key) for key in _TOPOLOGY_FIELDS}}
+    topology.update(source=found.get("source"), graph=found.get("graph"),
+                    unknown=found.get("unknown"),
+                    scheduler_reports=found.get("scheduler_reports"))
+    return topology
 
-        cpu = ResourceGraphManager().resource_graph.cpu or {}
-    except Exception:
-        cpu = {}
-    smallest = cpu.get("smallest") or {}
-    if smallest.get("physical_cores"):
-        return {"partition": wanted, "source": "resource_graph.cpu",
-                "sockets_per_node": smallest.get("sockets"),
-                "cores_per_socket": smallest.get("cores_per_socket"),
-                "threads_per_core": smallest.get("threads_per_core"),
-                "physical_cores_per_node": smallest.get("physical_cores"),
-                "cpus_per_node": smallest.get("cpus"),
-                "heterogeneous": cpu.get("heterogeneous")}
-    return {"partition": wanted, "source": None, **dict.fromkeys(fields)}
+
+_TOPOLOGY_FIELDS = ("sockets_per_node", "cores_per_socket", "threads_per_core",
+                    "physical_cores_per_node", "cpus_per_node", "heterogeneous")
 
 
 def _int(value: Any) -> Optional[int]:
@@ -176,8 +170,8 @@ def _int(value: Any) -> Optional[int]:
 def cores_plan(provider: str, spec: Mapping[str, Any], nodes: Optional[int]) -> Dict[str, Any]:
     """What a run's request claims per node, in physical cores.
 
-    The partition's topology is discovered (sinfo, else the collector's
-    graph); the request is the rendered spec plus JARVIS's per-core default
+    The topology is the resource graph's (:func:`_partition_topology`); the
+    request is the rendered spec plus JARVIS's per-core default
     (:func:`jarvis_cd.core.queues.core_request`).
     """
     from jarvis_cd.core.queues import core_request
@@ -206,7 +200,8 @@ def cores_plan(provider: str, spec: Mapping[str, Any], nodes: Optional[int]) -> 
         elif not spec.get("exclusive") and claimed < cores:
             meaning += "; other jobs may use the remaining cores (exclusive is not set)"
     elif request["source"] == "jarvis":
-        meaning = "each rank claims a whole core (--ntasks-per-core=1); topology unknown"
+        meaning = ("each rank claims a whole core (--ntasks-per-core=1); the topology is "
+                   f"unknown: {topology.get('unknown') or 'no reason given'}")
     elif request["source"] == "unset":
         meaning = "no rank request; Slurm's default task per node"
     else:

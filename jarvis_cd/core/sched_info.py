@@ -20,6 +20,11 @@ so it is safe on a login node:
   specs and the module system's modules, written whole to a JSON Lines file
   the section names (:mod:`jarvis_cd.core.site_installed`);
 * ``net``: the resource graph's effective data/control network;
+* ``cpu``: the resource graph's per-node topology section, and
+  ``cpu_topology`` (``jarvis.cpu-topology.v1``): the one topology that sizes
+  anything, the graph's smallest node, or a typed unknown with its reason and
+  the scheduler's configuration as unconfirmed evidence
+  (:mod:`jarvis_cd.core.cpu_topology`). Partitions carry no topology;
 * ``site_skills``: the skills stored next to the graph.
 
 Missing pieces become ``issues`` (``jarvis.issue.v1``), never an exception.
@@ -225,10 +230,19 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
                            ("graph", "site_graph", "present", "form", "effective", "override",
                             "collected_at", "collected_in", "legacy", "error")}
         issues.extend(report.get("issues") or [])
-        # per-node topology a collector read on the nodes (partitions carry sinfo's)
+        # per-node topology a collector read on the nodes: the only topology source
         document["cpu"] = ResourceGraphManager().resource_graph.cpu
     except Exception as error:
         document["net"] = {"error": str(error)[:1024]}
+    try:
+        from jarvis_cd.core.cpu_topology import cpu_topology
+
+        document["cpu_topology"] = cpu_topology()
+    except Exception as error:
+        document["cpu_topology"] = {"schema_version": "jarvis.cpu-topology.v1",
+                                    "source": None,
+                                    "unknown": f"JARVIS could not read the resource "
+                                               f"graph: {str(error)[:1024]}"}
     try:
         from jarvis_cd.core.site_skills import SiteSkills
 
