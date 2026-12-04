@@ -58,6 +58,7 @@ from jarvis_cd.core.spack_install import (
     InstallFailed,
     _utc_now,
     make_issue,
+    match_candidate,
 )
 
 METHODS = ("spack", "pip", "conda", "container")
@@ -261,15 +262,45 @@ def mpi_refused(context, method: str, package: str, name: str) -> Dict[str, Any]
     return issue
 
 
+def recorded_choice_fit(issue: Mapping[str, Any], entry: Mapping[str, Any],
+                        validate: Optional[Callable[[str], None]] = None
+                        ) -> Tuple[bool, str, Optional[Mapping[str, Any]]]:
+    """Whether a recorded answer to an earlier form of ``issue`` still stands, and why.
+
+    It stands while what it chose is still among the options and fits (or,
+    for a value the person named outside them, still passes ``validate``).
+    """
+    constraint = str(entry["constraint"])
+    subject = issue["subject"]
+    chosen = match_candidate(issue.get("candidates") or [], constraint)
+    if chosen is not None:
+        if chosen.get("fits") is False:
+            return False, (f"the recorded {subject} {constraint} no longer fits: "
+                           f"{chosen.get('why') or 'JARVIS gave no reason'}"), chosen
+        return True, f"the recorded {subject} {constraint} is still on offer", chosen
+    if validate is not None:
+        try:
+            validate(constraint)
+        except (OSError, ValueError) as error:
+            return False, f"the recorded {subject} {constraint} no longer works: {error}", None
+        return True, f"the recorded {subject} {constraint} still works", None
+    offered = ", ".join(str(c.get("constraint")) for c in issue.get("candidates") or [])
+    return False, (f"the recorded {subject} {constraint} is no longer among the options "
+                   f"JARVIS finds ({offered or 'none'})"), None
+
+
 def resolve_choice(context, decisions: Decisions, issue: Dict[str, Any],
                    validate: Optional[Callable[[str], None]] = None
                    ) -> Optional[Dict[str, Any]]:
     """The answer to ``issue``: recorded, else from ``answers.json``, else None.
 
-    A recorded answer applies only to the same ``issue_id`` (the question did
-    not change); an older one is reported in ``stale_decisions``. An answer
-    from ``answers.json`` is validated and recorded. With no answer the issue
-    is raised.
+    A recorded answer to the same ``issue_id`` applies. One to an earlier form
+    of the question (other options found) stands while its choice is still
+    on offer and fits (:func:`recorded_choice_fit`), and is recorded for this
+    form; otherwise it is reported in ``stale_decisions`` and the issue
+    carries the reason as ``previous_reason``. An answer from
+    ``answers.json`` is validated and recorded. With no answer the issue is
+    raised.
     """
     if issue["scope"] == "site":
         recorded = decisions.site(issue["subject"])
@@ -281,9 +312,22 @@ def resolve_choice(context, decisions: Decisions, issue: Dict[str, Any],
         if entry.get("issue_id") == issue["issue_id"] and entry.get("constraint"):
             context.note_decision(issue, entry, source="decisions_file", path=decisions.path)
             return entry
-    for entry in entries:
-        if not entry.get("constraint"):
-            continue
+    earlier = [entry for entry in entries if entry.get("constraint")]
+    if earlier:
+        entry = max(enumerate(earlier),
+                    key=lambda item: (str(item[1].get("answered_at") or ""), item[0]))[1]
+        stands, why, chosen = recorded_choice_fit(issue, entry, validate)
+        if stands:
+            answer = {key: entry[key] for key in ("constraint", "answered_at", "answered_by",
+                                                  "basis") if entry.get(key) is not None}
+            decisions.record(issue, answer, {
+                "candidate_id": chosen.get("id") if chosen is not None else None,
+                "carried_from": entry.get("issue_id"), "carried_at": _utc_now(),
+                "carried_because": why})
+            context.note_decision(issue, entry, source="decisions_file", path=decisions.path)
+            context.log(f"[{_utc_now()}] {issue['subject']}: the answer "
+                        f"{entry.get('issue_id')} stands: {why}\n")
+            return entry
         stale = {
             "issue_id": entry.get("issue_id"),
             "subject": issue["subject"],
@@ -292,13 +336,13 @@ def resolve_choice(context, decisions: Decisions, issue: Dict[str, Any],
             "path": str(decisions.path),
             "answered_at": entry.get("answered_at"),
             "superseded_by": issue["issue_id"],
-            "reason": "the candidates changed, so the question changed",
+            "reason": why,
         }
         if stale not in context.stale_decisions:
             context.stale_decisions.append(stale)
         issue["supersedes"] = entry.get("issue_id")
         issue["previous_answer"] = entry.get("constraint")
-        break
+        issue["previous_reason"] = why
     answer = context.answer_for(issue)
     if answer is not None:
         if validate is not None:

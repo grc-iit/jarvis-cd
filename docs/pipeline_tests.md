@@ -541,14 +541,24 @@ shared filesystem it needs working `flock`, the same as the Spack env lock.
 
 #### Decision provenance
 
-A recorded answer is replayed only for the `issue_id` it answered. Each
+A recorded answer stands while what it chose still fits. Each
 entry in `decisions.yaml` stores the `issue_id`, `constraint`, `answered_by`,
 `ask_id` and `answered_at`. An MPI answer also stores the chosen
 `candidate_key` and `candidate_id`, and `candidate_keys`, the set the
 question offered. When the question changes (for example a third MPI
 appears, so the candidate set changes), the new issue gets a new `issue_id`.
-JARVIS then asks again instead of replaying the old answer. The new issue
-carries `supersedes` (the old `issue_id`) and `previous_answer`. When the
+The earlier answer still stands when its choice is still on offer and fits:
+the chosen MPI is still a candidate, the chosen Spack root still has
+`bin/spack`, the chosen compiler is still usable on the build host, the
+chosen copy (`site_copy`) is still found and still fits the package's needs
+(the check behind each option's `fits`), or a method choice (pip python,
+conda, container engine, install method) is still among the options and
+fits. It is then recorded under the new `issue_id` with `carried_from` (or
+`rekeyed_from` for an MPI), `carried_at` and `carried_because`, keeping
+`answered_by` and `answered_at`. Only when the choice is gone or no longer
+fits does JARVIS ask again. The new issue carries `supersedes` (the old
+`issue_id`), `previous_answer`, and `previous_reason`: which need the
+recorded choice fails, or that it is gone. When the
 earlier choice is still offered, it also carries `previous_candidate_id` and
 `previous_candidate_key`, so a caller can preselect it.
 
@@ -586,7 +596,9 @@ JARVIS accepts such an entry once, when its `constraint` names exactly one
 current candidate (as its constraint, an alias, its id or its key). The
 answer is applied with `resolved_by: legacy_issue_id` and
 `recorded_issue_id` (the old id), and the entry is re-keyed (`rekeyed_from`
-holds the old id). From then on, the strict rule above applies. A legacy
+holds the old id). From then on, the rule above applies (`resolved_by:
+still_on_offer` when the set changed and the chosen MPI is still a
+candidate). A legacy
 entry whose constraint names no single candidate is listed in
 `stale_decisions` and asked again.
 
@@ -599,8 +611,8 @@ Every `jarvis.install-report.v1` (`ppl install [+check] +json`) reports:
 
 | Field | Content |
 |-------|---------|
-| `applied_decisions[]` | each answer this run used: `issue_id`, `kind`, `subject`, `scope`, `package`, `constraint`, `answered_by`, `ask_id`, `answered_at`, `source` (`answers_file` for a `--answers`/`JARVIS_INSTALL_ANSWERS` answer, `decisions_file` for a replayed one), `path` (the file it came from), and `recorded_to` (the decisions file it was written to); for an MPI also `candidate_id`, `candidate_key`, `resolved_by` (`issue_id` or `legacy_issue_id`), and `recorded_constraint`/`recorded_issue_id` when the stored entry differed |
-| `stale_decisions[]` | recorded answers that were not replayed because the question changed: `issue_id`, `constraint`, `candidate_key`, `path`, `answered_at`, `superseded_by`, `reason`, and `added_candidates`/`removed_candidates` (keys) when the old set is known |
+| `applied_decisions[]` | each answer this run used: `issue_id`, `kind`, `subject`, `scope`, `package`, `constraint`, `answered_by`, `ask_id`, `answered_at`, `source` (`answers_file` for a `--answers`/`JARVIS_INSTALL_ANSWERS` answer, `decisions_file` for a replayed one), `path` (the file it came from), and `recorded_to` (the decisions file it was written to); for an MPI also `candidate_id`, `candidate_key`, `resolved_by` (`issue_id`, `still_on_offer` or `legacy_issue_id`), and `recorded_constraint`/`recorded_issue_id` when the stored entry differed |
+| `stale_decisions[]` | recorded answers that no longer stand (their choice is gone or no longer fits): `issue_id`, `constraint`, `candidate_key`, `path`, `answered_at`, `superseded_by`, `reason` (the concrete one), and `added_candidates`/`removed_candidates` (keys) when the old set is known |
 | `open_issues[]` | the `issue_id`s still unanswered |
 | `decisions_path` | the decisions file in use |
 | `last_install` | `+check` only: what the last install wrote, even as a `+submit` job under `<execution>/install` (see [Install records](#install-records)) |

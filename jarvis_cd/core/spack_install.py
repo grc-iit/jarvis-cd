@@ -563,8 +563,9 @@ def spack_missing_issue(reason: str, site_spacks: Sequence[Mapping[str, Any]]) -
 def ensure_spack_available(context: "InstallContext", decisions: "Decisions") -> Optional[Dict[str, Any]]:
     """Make sure jarvis has a Spack; else raise the ``spack_missing`` issue.
 
-    A recorded answer (site decision ``spack``) is replayed only for the
-    exact same issue_id; an answer from ``answers.json`` is recorded. Either
+    A recorded answer (site decision ``spack``) is replayed while its root
+    still has ``bin/spack``, even when the Spacks found changed; an answer
+    from ``answers.json`` is recorded. Either
     one becomes ``JARVIS_SPACK_ROOT`` for this process (so the run's
     ``spack load`` and the provenance use it too). Returns the open issue,
     or None when Spack is available.
@@ -576,11 +577,22 @@ def ensure_spack_available(context: "InstallContext", decisions: "Decisions") ->
     answer: Optional[Mapping[str, Any]] = None
     recorded = decisions.site("spack")
     if recorded is not None and recorded.get("constraint"):
+        recorded_root = Path(str(recorded["constraint"])).expanduser()
         if recorded.get("issue_id") == issue["issue_id"]:
             answer = recorded
             context.note_decision(issue, recorded, source="decisions_file",
                                   path=decisions.path)
+        elif (recorded_root / "bin" / "spack").is_file():
+            # other Spacks found or gone: the chosen root still has its Spack
+            why = f"the recorded Spack {recorded_root} still has bin/spack"
+            answer = recorded
+            decisions.record(issue, recorded, {"carried_from": recorded.get("issue_id"),
+                                               "carried_at": _utc_now(),
+                                               "carried_because": why})
+            context.note_decision(issue, recorded, source="decisions_file",
+                                  path=decisions.path)
         else:
+            why = f"the recorded Spack {recorded_root} has no bin/spack any more"
             stale = {
                 "issue_id": recorded.get("issue_id"),
                 "subject": "spack",
@@ -589,12 +601,13 @@ def ensure_spack_available(context: "InstallContext", decisions: "Decisions") ->
                 "path": str(decisions.path),
                 "answered_at": recorded.get("answered_at"),
                 "superseded_by": issue["issue_id"],
-                "reason": "the Spack candidates changed, so the question changed",
+                "reason": why,
             }
             if stale not in context.stale_decisions:
                 context.stale_decisions.append(stale)
             issue["supersedes"] = recorded.get("issue_id")
             issue["previous_answer"] = recorded.get("constraint")
+            issue["previous_reason"] = why
     if answer is None:
         answer = context.answer_for(issue)
         if answer is not None:
@@ -1994,12 +2007,24 @@ def apply_build_compilers(
         "?", [], host=str(document.get("host")), usable=usable, origin="replay"
     ) if usable else None
     if recorded is not None:
-        if (question is not None and recorded.get("issue_id") == question["issue_id"]
-                and find_compiler(usable, str(recorded.get("constraint")))):
+        recorded_compiler = find_compiler(compilers, str(recorded.get("constraint")))
+        if question is not None and recorded_compiler is not None \
+                and recorded_compiler.get("usable"):
+            # the chosen compiler is still usable here, whatever else changed
             required, required_source = str(recorded["constraint"]), "decisions_file"
             context.note_decision(question, recorded, source="decisions_file",
                                   path=planner.decisions.path)
         else:
+            host = document.get("host")
+            if recorded_compiler is None:
+                why = (f"the recorded compiler {recorded.get('constraint')} is not among "
+                       f"the build host {host}'s compilers")
+            elif not recorded_compiler.get("usable"):
+                missing = ", ".join(recorded_compiler.get("missing") or []) or "unknown"
+                why = (f"the recorded compiler {recorded.get('constraint')} is not usable "
+                       f"on the build host {host} (missing: {missing})")
+            else:
+                why = f"the build host {host} has no usable compiler"
             stale = {
                 "issue_id": recorded.get("issue_id"),
                 "subject": "compiler",
@@ -2008,7 +2033,7 @@ def apply_build_compilers(
                 "path": str(planner.decisions.path),
                 "answered_at": recorded.get("answered_at"),
                 "superseded_by": question["issue_id"] if question else None,
-                "reason": "the build host's usable compilers changed",
+                "reason": why,
             }
             if stale not in context.stale_decisions:
                 context.stale_decisions.append(stale)
@@ -2929,7 +2954,7 @@ class InstallContext:
         self.used_answers: List[str] = []
         #: every recorded answer this run applied, with where it came from
         self.applied_decisions: List[Dict[str, Any]] = []
-        #: recorded answers not replayed because their question changed
+        #: recorded answers that no longer stand (choice gone or no longer fits)
         self.stale_decisions: List[Dict[str, Any]] = []
         #: answers that named none of their question's candidates (ignored)
         self.rejected_answers: List[Dict[str, Any]] = []
@@ -3570,10 +3595,10 @@ class SpackPlanner:
             identity_keys=keys,
         )
         if recorded is not None and recorded.get("constraint"):
-            # A recorded answer is replayed only for the same question (the
-            # same candidate set, identified by stable keys), applying the
-            # chosen candidate's current constraint. A changed set has a new
-            # issue_id and is asked again.
+            # A recorded answer stands while the MPI it chose is still a
+            # candidate (found by its stable key, or its constraint), applying
+            # that candidate's current constraint; a changed set re-keys it.
+            # It is asked again only when the chosen MPI is gone.
             resolved = self._resolve_recorded_mpi(recorded, issue, options)
             if resolved is not None:
                 chosen, resolved_by = resolved
@@ -3623,7 +3648,9 @@ class SpackPlanner:
                 "answered_at": recorded.get("answered_at"),
                 "superseded_by": issue["issue_id"],
                 "reason": (
-                    "the candidate set changed, so the question changed"
+                    f"the recorded MPI {recorded.get('constraint')} "
+                    f"({recorded.get('candidate_key') or 'no candidate key'}) is no longer "
+                    "among this site's MPI providers"
                     if recorded.get("candidate_keys") is not None or recorded.get("candidate_key")
                     else "recorded before candidate keys, and its constraint names no "
                     "single current candidate"
@@ -3642,6 +3669,7 @@ class SpackPlanner:
                 self.context.stale_decisions.append(stale)
             issue["supersedes"] = recorded.get("issue_id")
             issue["previous_answer"] = recorded.get("constraint")
+            issue["previous_reason"] = stale["reason"]
             if previous is not None:
                 # The earlier choice is still on offer: a caller can preselect it.
                 issue["previous_candidate_id"] = previous["id"]
@@ -3675,7 +3703,9 @@ class SpackPlanner:
         constraint-based id can't be recomputed reliably (older listings
         offered same-prefix externals as separate candidates), so it is
         accepted once when its constraint names exactly one current
-        candidate; the caller then re-keys it.
+        candidate; the caller then re-keys it. ``still_on_offer``: other
+        MPIs were found or are gone, and the chosen one (by ``candidate_key``
+        or constraint) is still a candidate; the caller re-keys it.
         """
         def chosen() -> Optional[Mapping[str, Any]]:
             if recorded.get("candidate_key"):
@@ -3691,7 +3721,10 @@ class SpackPlanner:
             named = matching_candidates(options, recorded["constraint"])
             if len(named) == 1:
                 return named[0], "legacy_issue_id"
-        return None
+            return None
+        # other MPIs found or gone: the chosen one is still on offer
+        candidate = chosen()
+        return (candidate, "still_on_offer") if candidate is not None else None
 
     def _spec_nodes(
         self, package: str, tokens: Sequence[str], entry: Dict[str, Any]
