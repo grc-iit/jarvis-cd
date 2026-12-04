@@ -718,23 +718,32 @@ def persist_net_section(
     net: Optional[Dict[str, Any]],
     *,
     facts: Optional[Dict[str, Dict[str, Any]]] = None,
+    reasons: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Save net facts into JARVIS's own graph's net section, under a lock.
+    """Keep net facts a launch collected, under a lock.
 
-    With ``facts`` (per-host collector output) the save merges per host:
+    With ``facts`` (per-host collector output) the facts merge per host:
     the collected hosts' entries are replaced, all other hosts are kept,
     and the selection is recomputed over the union (``merge_net_facts``);
     the merged section is returned as ``net``. Without ``facts``, ``net``
-    replaces the section. A person's override already in the file is
-    kept either way. With a site graph, a net section the site publishes is
-    the starting point until JARVIS has one of its own; the site graph is
-    never written. Never raises: the launch has its facts either way.
+    replaces the section. A person's override already there is kept
+    either way.
+
+    Without a site graph the section is written into JARVIS's own graph
+    (``persisted: True``). With a site graph nothing is written: the merged
+    section (onto the previous collector proposal, else the graph's own v1
+    net) becomes a ``net`` proposal (``persisted: False``, ``proposed:
+    True``, ``proposals``: the file) with ``reasons`` saying why the launch
+    collected. Never raises: the launch has its facts either way.
     """
+    from jarvis_cd.util.site_state import site_graph_file
+
+    if site_graph_file() is not None:
+        return _propose_net_section(net, facts=facts, reasons=reasons)
+
     import tempfile
 
     import yaml
-
-    from jarvis_cd.util.site_state import read_graph_file, site_graph_file
 
     result: Dict[str, Any] = {"persisted": False}
     try:
@@ -756,22 +765,7 @@ def persist_net_section(
                 graph = {}
             replaced_form = classify_net_section(graph.get("net"))["form"]
             previous = graph.get("net") if isinstance(graph.get("net"), dict) else None
-            if previous is None:
-                published = (read_graph_file(site_graph_file()) or {}).get("net")
-                previous = published if isinstance(published, dict) else None
-            if facts is not None:
-                section, merge = merge_net_facts(
-                    previous, facts,
-                    override=(previous or {}).get("override")
-                    if previous is not None else (net or {}).get("override"),
-                )
-                result["merge"] = merge
-            else:
-                section = dict(net or {})
-                if previous is not None:
-                    section["override"] = previous.get("override")
-                result["merge"] = {"mode": "replaced",
-                                   "replaced_collected_on": (previous or {}).get("collected_on")}
+            section, result["merge"] = _merged_net(previous, net, facts)
             if replaced_form in (NET_LEGACY_FORM, "unreadable"):
                 # an older or unreadable value in JARVIS's own graph gives way
                 result["merge"]["replaced_form"] = replaced_form
@@ -790,6 +784,62 @@ def persist_net_section(
             finally:
                 Path(temporary).unlink(missing_ok=True)
         result["persisted"] = True
+        result["net"] = section
+    except Exception as error:
+        result["error"] = str(error)[:500]
+    return result
+
+
+def _merged_net(
+    previous: Optional[Dict[str, Any]],
+    net: Optional[Dict[str, Any]],
+    facts: Optional[Dict[str, Dict[str, Any]]],
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(section, merge)``: ``facts`` merged onto ``previous`` (or ``net`` as is)."""
+    if facts is not None:
+        return merge_net_facts(
+            previous, facts,
+            override=(previous or {}).get("override")
+            if previous is not None else (net or {}).get("override"),
+        )
+    section = dict(net or {})
+    if previous is not None:
+        section["override"] = previous.get("override")
+    return section, {"mode": "replaced",
+                     "replaced_collected_on": (previous or {}).get("collected_on")}
+
+
+def _propose_net_section(
+    net: Optional[Dict[str, Any]],
+    *,
+    facts: Optional[Dict[str, Dict[str, Any]]],
+    reasons: Optional[List[str]],
+) -> Dict[str, Any]:
+    """With a site graph: record the collected net as a proposal, write no graph."""
+    from jarvis_cd.core import graph_proposals
+    from jarvis_cd.util.site_state import graph_file, read_graph_file
+
+    result: Dict[str, Any] = {"persisted": False, "proposed": False}
+    try:
+        current = (read_graph_file(graph_file()) or {}).get("net")
+        result["path"] = str(graph_file())
+        with graph_proposals.locked():
+            stored = graph_proposals.load()["sections"].get("net") or {}
+            earlier = ((stored.get("alternatives") or {}).get("collector") or {}).get("value")
+            if isinstance(earlier, dict):
+                previous: Optional[Dict[str, Any]] = earlier
+            else:
+                previous = current if classify_net_section(current)["form"] == "v1" else None
+            section, result["merge"] = _merged_net(previous, net, facts)
+            why = graph_proposals.gap_reason("net", current, section)
+            path = graph_proposals.record(
+                "net", section, "collector", why=why, reasons=reasons,
+                detail={"hosts": section.get("collected_on"),
+                        "job": section.get("collected_in"),
+                        "collected_at": section.get("collected_at")},
+                holding_lock=True,
+            )
+        result.update(proposed=True, proposals=str(path), why=why)
         result["net"] = section
     except Exception as error:
         result["error"] = str(error)[:500]
@@ -1043,14 +1093,15 @@ def network_disabled(*envs: Optional[Dict[str, Any]]) -> bool:
 
 
 def active_graph_file() -> Path:
-    """JARVIS's own (writable) graph file, without initializing JARVIS.
+    """The one graph file JARVIS reads, without initializing JARVIS.
 
-    With ``JARVIS_RESOURCE_GRAPH`` this is the graph in the site home, never
-    the site graph, which JARVIS only reads (:mod:`jarvis_cd.util.site_state`).
+    With ``JARVIS_RESOURCE_GRAPH`` this is the site graph (or the person's
+    site copy of it), which JARVIS never writes on its own; without it,
+    JARVIS's own graph (:func:`jarvis_cd.util.site_state.graph_file`).
     """
-    from jarvis_cd.util.site_state import own_graph_file
+    from jarvis_cd.util.site_state import graph_file
 
-    return own_graph_file()
+    return graph_file()
 
 
 NET_LEGACY_FORM = "legacy_list"
@@ -1099,11 +1150,11 @@ def classify_net_section(value: Any) -> Dict[str, Any]:
 
 
 def net_section_status() -> Dict[str, Any]:
-    """The effective graph's ``net`` value, classified, with its file.
+    """The graph's ``net`` value, classified, with its file.
 
-    :func:`classify_net_section` plus ``graph`` (the file the section comes
-    from) and ``graph_errors`` (graph files that exist but can't be read; a
-    net in one of them is ``unreadable`` when no other file gives one).
+    :func:`classify_net_section` plus ``graph`` (the one graph file) and
+    ``graph_errors`` (the file exists but can't be read: its net is then
+    ``unreadable``).
     """
     from jarvis_cd.util.site_state import effective_graph_status
 
@@ -1124,7 +1175,7 @@ def net_section_status() -> Dict[str, Any]:
 def load_net_section() -> Optional[Dict[str, Any]]:
     """Load the graph's ``net`` section without initializing JARVIS.
 
-    JARVIS's own section when it has one, else the site graph's. Only the v1
+    The one graph's section. Only the v1
     form: a legacy list has no per-node facts, so a launch collects them.
     """
     return net_section_status()["net"]

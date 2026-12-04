@@ -21,7 +21,7 @@ NO_CPU = {
     "cores_per_socket": None, "threads_per_core": None, "physical_cores_per_node": None,
     "cpus_per_node": None, "heterogeneous": None,
     "unknown": "the resource graph /site/resource_graph.yaml has no cpu section "
-               "(jarvis rg build)",
+               "(jarvis rg confirm cpu)",
     "scheduler_reports": {"confirmed": False, "partitions": [
         {"partition": "compute", "threads_per_core": 2, "physical_cores_per_node": 20}]},
 }
@@ -159,11 +159,15 @@ def test_cpu_topology_comes_from_the_graph_only(tmp_path):
     assert found["scheduler_reports"] is None
 
 
-def test_cpu_topology_without_a_cpu_section_is_unknown_with_scheduler_evidence(tmp_path):
+def test_cpu_topology_without_a_cpu_section_is_unknown_with_scheduler_evidence(
+        tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from jarvis_cd.core import cpu_topology as module
+    from jarvis_cd.core import graph_proposals
 
+    monkeypatch.delenv("JARVIS_RESOURCE_GRAPH", raising=False)
+    monkeypatch.setenv("JARVIS_SITE_HOME", str(tmp_path / "home"))
     listing = SimpleNamespace(returncode=0, stdout="compute*|2|10|2\ndebug|2|10|2\n")
     with patch("jarvis_cd.core.config.Jarvis.get_instance",
                return_value=_graph_at(tmp_path, {"storage": {}})), \
@@ -171,10 +175,34 @@ def test_cpu_topology_without_a_cpu_section_is_unknown_with_scheduler_evidence(t
             patch("jarvis_cd.core.queues.run_query", return_value=(listing, None)):
         found = module.cpu_topology("compute")
     assert found["source"] is None and found["threads_per_core"] is None
-    assert found["unknown"].endswith("has no cpu section (jarvis rg build)")
+    assert found["unknown"].endswith("has no cpu section (jarvis rg confirm cpu)")
     reports = found["scheduler_reports"]
     assert reports["confirmed"] is False and "never used for sizing" in reports["what"]
     assert reports["partitions"] == [{"partition": "compute", "sockets_per_node": 2,
                                       "cores_per_socket": 10, "threads_per_core": 2,
                                       "physical_cores_per_node": 20,
                                       "heterogeneous": False}]
+    # the evidence is recorded as a cpu proposal, shaped like the graph's section
+    assert found["proposal"] == str((tmp_path / "home").resolve() / "graph-proposals.yaml")
+    proposal = graph_proposals.load()["sections"]["cpu"]
+    assert proposal["why"] == "missing"
+    assert proposal["alternatives"]["scheduler_config"]["value"] == {
+        "smallest": {"physical_cores": 20, "threads_per_core": 2, "cpus": 40,
+                     "sockets": 2, "cores_per_socket": 10},
+        "heterogeneous": False}
+    assert proposal["alternatives"]["scheduler_config"]["detail"]["command"] == (
+        "sinfo --noheader --format=%P|%X|%Y|%Z")
+
+
+def test_scheduler_reports_proposal_takes_the_smallest_partition():
+    from jarvis_cd.core.cpu_topology import proposal_value
+
+    value = proposal_value({"partitions": [
+        {"partition": "big", "sockets_per_node": 2, "cores_per_socket": 16,
+         "threads_per_core": 2, "physical_cores_per_node": 32, "heterogeneous": False},
+        {"partition": "small", "sockets_per_node": 2, "cores_per_socket": 8,
+         "threads_per_core": 1, "physical_cores_per_node": 16, "heterogeneous": False},
+    ]})
+    assert value == {"smallest": {"physical_cores": 16, "threads_per_core": 1, "cpus": 16,
+                                  "sockets": 2, "cores_per_socket": 8},
+                     "heterogeneous": True}

@@ -55,7 +55,7 @@ raise it too.
 | `partitions[]` | see below |
 | `mpi` | see below (absent with `+no_mpi`) |
 | `installed` | what the site already has installed: every Spack's installed specs and the module system's modules, see below |
-| `net` | the resource graph's network: `graph`, `site_graph`, `present`, `form` (`v1`, `legacy_list`, `unreadable`, `absent`), `effective` (`data` and `control`), `override`, `collected_at`, `collected_in`, `legacy` (a legacy list as read) and `error` (why it is unreadable) (see [resource-graph-network.md](resource-graph-network.md)) |
+| `net` | the resource graph's network: `graph` (the one graph file read), `site_graph`, `graph_status` (which graph is read and what is beside it, see [Proposals and confirm](resource_graph.md#proposals-and-confirm)), `present`, `form` (`v1`, `legacy_list`, `unreadable`, `absent`), `effective` (`data` and `control`), `override`, `collected_at`, `collected_in`, `legacy` (a legacy list as read) and `error` (why it is unreadable) (see [resource-graph-network.md](resource-graph-network.md)) |
 | `cpu` | the resource graph's `cpu` section (`jarvis.resource-graph.cpu.v1`): the topology the collector read on each node it ran on, or `null` before a collection (see [Whole cores per rank](scheduler.md#whole-cores-per-rank)) |
 | `site_skills[]` | the site's skills: `name`, `description`, `path`, `sha256`, `source` (`site` when the site publishes it beside its graph, `jarvis` for JARVIS's own; see [site-skills.md](site-skills.md)) |
 | `issues[]` | what is missing, see below |
@@ -90,8 +90,13 @@ resource graph JARVIS places ranks from: `cpu_topology`
 `graph` it read. A graph without a `cpu` section, or one that names no
 `threads_per_core`, is unknown: `source` is `null`, `unknown` says why, and
 `scheduler_reports` carries what the scheduler's configuration says (Slurm
-`sinfo` `%X|%Y|%Z` per partition) with `confirmed: false`. That is evidence
-for a person to confirm into the graph (`jarvis rg build`), never a size.
+`sinfo` `%X|%Y|%Z` per partition) with `confirmed: false`. That is evidence,
+never a size: JARVIS records it as a `cpu` proposal (source
+`scheduler_config`, the smallest partition, `heterogeneous` when partitions
+differ) and `proposal` names the proposals file. A person checks it with
+`jarvis rg proposals` and writes it into the graph with
+`jarvis rg confirm cpu` (see
+[Proposals and confirm](resource_graph.md#proposals-and-confirm)).
 
 #### PBS, LSF and Flux queues
 
@@ -238,10 +243,11 @@ site home is not asked about: Spack's reuse answers from it.
 | `jarvis_not_initialized` | `jarvis.issue.v1` | `JARVIS_ROOT` has no `jarvis_config.yaml`. The rest of the document is still filled in, and the command still exits 0; `field` is `JARVIS_ROOT` and `remedy` says to run `jarvis init` once on that root. Pipeline commands refuse until then |
 
 `sched info` does not need an initialized root. It reads the site graph
-named by `JARVIS_RESOURCE_GRAPH` when that is set, overlaid with JARVIS's
-own graph in the site home (see
+named by `JARVIS_RESOURCE_GRAPH` when that is set (or the person's site
+copy of it), read alone (see
 [Site-level graph](resource_graph.md#site-level-graph-jarvis_resource_graph)),
-and otherwise `<JARVIS_ROOT>/resource_graph.yaml` if it exists.
+and otherwise the site home's `resource_graph.yaml` (by default
+`<JARVIS_ROOT>/resource_graph.yaml`) if it exists.
 
 The `spack_missing` issue can be answered here too. Write the answer to
 `answers.json` and pass it to `ppl install --answers`, or prepare a JARVIS

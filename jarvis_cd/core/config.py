@@ -3,7 +3,7 @@ import os
 import tempfile
 import yaml
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Iterable, Optional
 from jarvis_cd.core.execution import validate_pipeline_id
 from jarvis_cd.util.hostfile import Hostfile
 
@@ -226,8 +226,10 @@ class Jarvis:
         self.repos_file = self.jarvis_root / "repos.yaml"
         # JARVIS_RESOURCE_GRAPH names a graph the site publishes, shared by
         # every JARVIS root on the site (for example a relay's per-job roots).
-        # JARVIS only reads it; what JARVIS records goes to its own graph in
-        # the site home (util.site_state), which overlays the site's.
+        # There is one graph and every reader reads it alone
+        # (util.site_state.graph_file): the site's (or the person's copy of
+        # it), else JARVIS's own. With a site graph JARVIS never writes a
+        # graph on its own; what it collects becomes a proposal.
         from jarvis_cd.util import site_state
 
         self.site_graph_file: Optional[Path] = site_state.site_graph_file()
@@ -235,8 +237,9 @@ class Jarvis:
         # JARVIS_SITE_HOME (or a site graph) makes the site home one record
         # shared by every root; without either each root is its own record.
         self.site_home_shared = site_state.shared_site_home()
-        self.resource_graph_file = (
-            site_state.own_graph_file()
+        # The graph without a site graph; the site home's state lives beside it.
+        self.home_graph_file: Path = (
+            site_state.home_graph_file()
             if self.site_home_shared
             else self.jarvis_root / "resource_graph.yaml"
         )
@@ -351,9 +354,9 @@ class Jarvis:
         resource_graph_exists = self.resource_graph_file.exists()
         if self.resource_graph_is_site:
             logger.info(
-                f"Using the site resource graph {self.site_graph_file} "
-                f"({RESOURCE_GRAPH_ENVIRONMENT}, read-only); JARVIS records its "
-                f"own facts in {self.resource_graph_file}"
+                f"Using the site resource graph {self.resource_graph_file} "
+                f"({RESOURCE_GRAPH_ENVIRONMENT}); JARVIS does not write it on its "
+                f"own: what it collects becomes a proposal (jarvis rg proposals)"
             )
         elif self.site_home_shared:
             # A shared site home's graph belongs to every root: init never
@@ -534,13 +537,10 @@ class Jarvis:
         return self._effective_repositories(repositories)
 
     def load_resource_graph(self) -> Dict[str, Any]:
-        """Load the graph JARVIS acts on (its own graph over the site's)."""
-        from jarvis_cd.util.site_state import merge_graphs, read_graph_file
+        """Load the one graph JARVIS acts on (:attr:`resource_graph_file`)."""
+        from jarvis_cd.util.site_state import read_graph_file
 
-        own = read_graph_file(self.resource_graph_file)
-        if self.site_graph_file is not None:
-            own = merge_graphs(read_graph_file(self.site_graph_file), own)
-        return own or {"storage": {}, "network": {}}
+        return read_graph_file(self.resource_graph_file) or {"storage": {}, "network": {}}
 
     def save_config(self, config: Dict[str, Any]):
         """Save jarvis configuration with canonical state-root paths."""
@@ -567,24 +567,26 @@ class Jarvis:
             "repos": [entry for entry in entries if not self._is_builtin_entry(entry)],
         }
 
-    def save_resource_graph(self, resource_graph: Dict[str, Any]):
-        """Atomically save JARVIS's own graph (never the site graph).
+    def save_resource_graph(self, resource_graph: Dict[str, Any], *,
+                            source: Optional[str] = None,
+                            sections: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """Save the graph, or, with a site graph, propose what differs from it.
 
-        With a site graph, only what differs from it is written, so a later
-        update the site publishes still reaches every section JARVIS left
-        alone.
+        Without a site graph the whole graph is written atomically (mode
+        0600) to JARVIS's own graph. With one nothing is written: every
+        top-level section (or only ``sections``) whose value differs from
+        the graph file's becomes a proposal from ``source``
+        (:mod:`jarvis_cd.core.graph_proposals`); the person's
+        ``install_placement`` and ``software`` are never proposed. Returns
+        ``{"written": <file>}`` or ``{"proposed": [...], "proposals": <file>}``.
         """
-        from jarvis_cd.util.site_state import own_sections, read_graph_file
-
         if self.site_graph_file is not None:
-            if self.resource_graph_file.resolve() == self.site_graph_file:
-                raise ValueError(
-                    f"refusing to write the site graph {self.site_graph_file}; "
-                    f"it is read-only ({RESOURCE_GRAPH_ENVIRONMENT})"
-                )
-            resource_graph = own_sections(read_graph_file(self.site_graph_file),
-                                          resource_graph)
-        graph_dir = self.resource_graph_file.parent
+            from jarvis_cd.core import graph_proposals
+
+            return graph_proposals.propose_graph(resource_graph, source=source,
+                                                 sections=sections)
+        target = self.resource_graph_file
+        graph_dir = target.parent
         graph_dir.mkdir(parents=True, exist_ok=True)
         persisted_graph = copy.deepcopy(resource_graph)
         descriptor, temporary_name = tempfile.mkstemp(
@@ -601,11 +603,25 @@ class Jarvis:
                 yaml.dump(persisted_graph, stream, default_flow_style=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary_path, self.resource_graph_file)
-            self._resource_graph = None  # the next read overlays it on the site's again
+            os.replace(temporary_path, target)
+            self._resource_graph = None
             _fsync_directory(graph_dir)
         finally:
             temporary_path.unlink(missing_ok=True)
+        return {"written": str(target)}
+
+    @property
+    def resource_graph_file(self) -> Path:
+        """The one graph JARVIS reads (:func:`jarvis_cd.util.site_state.graph_file`).
+
+        With a site graph: that file, or the person's site copy of it.
+        Without one: :attr:`home_graph_file`.
+        """
+        if self.site_graph_file is not None:
+            from jarvis_cd.util.site_state import graph_file
+
+            return graph_file()
+        return self.home_graph_file
 
     def add_repo(self, repo_path: str, force: bool = False) -> bool:
         """Add a repository to the repos configuration.

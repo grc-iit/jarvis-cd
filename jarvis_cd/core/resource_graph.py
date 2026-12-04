@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional, cast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import yaml
-
 from jarvis_cd.core.config import Jarvis
 from jarvis_cd.util.resource_graph import ResourceGraph
 from jarvis_cd.util.logger import logger
@@ -108,7 +106,7 @@ class ResourceGraphManager:
         self.jarvis = Jarvis.get_instance()
         self.resource_graph = ResourceGraph()
 
-        # Load the graph JARVIS acts on: its own over the site's, when named
+        # Load the one graph JARVIS acts on (site_state.graph_file)
         try:
             self._load_effective(self.resource_graph)
         except Exception:
@@ -116,13 +114,12 @@ class ResourceGraphManager:
             pass
 
     def _load_effective(self, graph: ResourceGraph) -> None:
-        """Fill ``graph`` from the effective view (own file over the site's)."""
-        own = self.jarvis.resource_graph_file
-        site = getattr(self.jarvis, "site_graph_file", None)
-        if not own.exists() and (site is None or not Path(site).exists()):
-            raise FileNotFoundError(f"Resource graph file not found: {own}")
-        graph.load_from_dict(self.jarvis.load_resource_graph(), hostname=own.stem,
-                             source=str(own if site is None else f"{own} over {site}"))
+        """Fill ``graph`` from the one graph file JARVIS reads."""
+        path = self.jarvis.resource_graph_file
+        if not path.exists():
+            raise FileNotFoundError(f"Resource graph file not found: {path}")
+        graph.load_from_dict(self.jarvis.load_resource_graph(), hostname=path.stem,
+                             source=str(path))
 
     def build(
         self,
@@ -205,8 +202,9 @@ class ResourceGraphManager:
         # confirmed placement answers are the person's, not collected facts
         self.resource_graph.install_placement = self._stored_install_placement(previous)
 
-        # Save resource graph
-        self._save()
+        # Save resource graph (with a site graph: net and cpu become proposals;
+        # a net-only collect proposes only what it collected)
+        self._save(sections=("net", "cpu") if net_only else None)
 
         # Display summary
         if not net_only:
@@ -402,13 +400,34 @@ class ResourceGraphManager:
         collected = [host for host in nodes if host in self._collected_hosts]
         return JarvisIssueError([collect_failure_issue(nodes, collected, failures)])
 
-    def _save(self):
-        """Save resource graph through the configured JARVIS state boundary."""
+    def _save(self, *, source: Optional[str] = None,
+              sections: Optional[Any] = None) -> Dict[str, Any]:
+        """Save the graph through the JARVIS state boundary.
+
+        With a site graph nothing is written: what differs from the graph
+        becomes a proposal from ``source`` (only ``sections`` when given).
+        """
         self.resource_graph.install_placement = self._stored_install_placement(
             self.resource_graph
         )
         self.resource_graph.software = self._stored_software(self.resource_graph)
-        self.jarvis.save_resource_graph(self.resource_graph.to_dict())
+        result = self.jarvis.save_resource_graph(self.resource_graph.to_dict(),
+                                                 source=source, sections=sections)
+        self._log_proposals(result)
+        return result if isinstance(result, dict) else {}
+
+    @staticmethod
+    def _log_proposals(result: Any) -> None:
+        if not isinstance(result, dict) or "proposals" not in result:
+            return
+        if result.get("proposed"):
+            logger.info(
+                f"The site graph is the cluster's: recorded {', '.join(result['proposed'])} "
+                f"as proposals in {result['proposals']} (see jarvis rg proposals; "
+                f"jarvis rg confirm SECTION writes one into the graph)"
+            )
+        else:
+            logger.info("The site graph already holds what was collected; nothing to propose")
 
     def _stored_software(
         self, fallback: Optional[ResourceGraph] = None
@@ -422,15 +441,10 @@ class ResourceGraphManager:
         return fallback.software if fallback is not None else None
 
     def _stored_document(self) -> Optional[Dict[str, Any]]:
-        """The stored effective graph (own file over the site's), or None."""
-        from jarvis_cd.util.site_state import merge_graphs, read_graph_file
+        """The stored graph (the one file JARVIS reads), or None."""
+        from jarvis_cd.util.site_state import read_graph_file
 
-        own = read_graph_file(self.jarvis.resource_graph_file)
-        site_file = getattr(self.jarvis, "site_graph_file", None)
-        if site_file is None:
-            return own
-        site = read_graph_file(site_file)
-        return None if own is None and site is None else merge_graphs(site, own)
+        return read_graph_file(self.jarvis.resource_graph_file)
 
     def _stored_install_placement(
         self, fallback: Optional[ResourceGraph] = None
@@ -447,7 +461,12 @@ class ResourceGraphManager:
         return fallback.install_placement if fallback is not None else None
 
     def _activate(self, loaded_graph: ResourceGraph) -> None:
-        """Publish a graph while keeping every live view coherent on failure."""
+        """Publish a graph while keeping every live view coherent on failure.
+
+        With a site graph nothing is written: the loaded graph's sections
+        that differ from the site graph become ``rg_load`` proposals, and
+        the live view stays the site graph.
+        """
         if loaded_graph.install_placement is None:
             loaded_graph.install_placement = self._stored_install_placement(
                 self.resource_graph
@@ -455,7 +474,7 @@ class ResourceGraphManager:
         if loaded_graph.software is None:
             loaded_graph.software = self._stored_software(self.resource_graph)
         try:
-            self.jarvis.save_resource_graph(loaded_graph.to_dict())
+            result = self.jarvis.save_resource_graph(loaded_graph.to_dict(), source="rg_load")
         except Exception:
             # The Jarvis cache changes immediately after the atomic replace. A
             # later directory-fsync error therefore means the file and cache are
@@ -477,14 +496,21 @@ class ResourceGraphManager:
             else:
                 self.resource_graph = active_graph
             raise
+        self._log_proposals(result)
+        if isinstance(result, dict) and "proposals" in result:
+            return
         self.resource_graph = loaded_graph
+
+    def _activated_at(self) -> str:
+        if getattr(self.jarvis, "site_graph_file", None) is not None:
+            return "proposed what differs from the site graph (jarvis rg proposals)"
+        return f"activated it at {self.jarvis.resource_graph_file}"
 
     def load(self, file_path: Optional[Path] = None):
         """
         Load resource graph from file.
 
         :param file_path: Source graph, or the configured active graph when omitted
-            (with a site graph: JARVIS's own graph over the site's)
         """
         loaded_graph = ResourceGraph()
         if file_path is None:
@@ -495,10 +521,7 @@ class ResourceGraphManager:
                 raise FileNotFoundError(f"Resource graph file not found: {file_path}")
             loaded_graph.load_from_file(file_path)
         self._activate(loaded_graph)
-        logger.success(
-            f"Loaded resource graph from {file_path} and activated it at "
-            f"{self.jarvis.resource_graph_file}"
-        )
+        logger.success(f"Loaded resource graph from {file_path} and {self._activated_at()}")
 
     def list_builtins(self) -> List[str]:
         """Return the exact packaged resource-graph profile catalog."""
@@ -514,21 +537,21 @@ class ResourceGraphManager:
             loaded_graph = ResourceGraph()
             loaded_graph.load_from_file(snapshot)
         self._activate(loaded_graph)
-        logger.success(
-            f"Loaded builtin resource graph from {source} and activated it at "
-            f"{self.jarvis.resource_graph_file}"
-        )
+        logger.success(f"Loaded builtin resource graph from {source} and {self._activated_at()}")
         return source, source_sha256
 
     def net_report(self) -> Dict[str, Any]:
         """Return the ``net`` query: selection, override, effective choice."""
         from jarvis_cd.util.network import NET_SCHEMA, resolve_launch_network
+        from jarvis_cd.util.site_state import graph_status
 
         net = self.resource_graph.net
         net_status = getattr(self.resource_graph, "net_status", None) or {}
+        status = graph_status()
         document: Dict[str, Any] = {
             "schema_version": "jarvis.resource-graph.net-report.v1",
-            "graph": str(self.jarvis.resource_graph_file),
+            "graph": status["graph"],
+            "graph_status": status,
             "site_graph": bool(getattr(self.jarvis, "resource_graph_is_site", False)),
             "site_graph_file": (str(self.jarvis.site_graph_file)
                                 if getattr(self.jarvis, "site_graph_file", None) else None),
@@ -672,39 +695,36 @@ class ResourceGraphManager:
                 for key in ("data", "control", "set_at", "set_by", "reason")
             }
         net["override"] = override
-        self._save()
-        return self.net_report()
+        return self._net_saved(self._save(source="net_set", sections=("net",)))
 
     def net_clear(self) -> Dict[str, Any]:
         """Drop the person's override; the graph selection applies again."""
         net = self.resource_graph.net
         if net and net.get("override"):
             net["override"] = None
-            self._save()
+            return self._net_saved(self._save(source="net_set", sections=("net",)))
         return self.net_report()
 
+    def _net_saved(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """The net report after a save; with a site graph, says it is a proposal."""
+        report = self.net_report()
+        if "proposals" in result:
+            report["proposed"] = {
+                "sections": result.get("proposed") or [],
+                "proposals": result["proposals"],
+                "note": "the site graph is the cluster's: this change is a proposal "
+                        "until jarvis rg confirm net writes it",
+            }
+        return report
+
     def show(self):
-        """Display the current resource graph YAML.
-
-        With a site graph this is the effective view: JARVIS's own graph over
-        the site's, with a comment naming both files.
-        """
+        """Display the current resource graph YAML: the one file JARVIS reads."""
         default_path = self.jarvis.resource_graph_file
-        site_file = getattr(self.jarvis, "site_graph_file", None)
-
-        if site_file is not None:
-            if not default_path.exists() and not Path(site_file).exists():
-                logger.warning("No resource graph found. Run 'jarvis rg build' first.")
-                return
-            print(f"# site graph (read-only): {site_file}")
-            print(f"# JARVIS's own graph: {default_path}")
-            print(yaml.safe_dump(self.jarvis.load_resource_graph(),
-                                 default_flow_style=False, sort_keys=False), end="")
-            return
-
         if not default_path.exists():
             logger.warning("No resource graph found. Run 'jarvis rg build' first.")
             return
+        if getattr(self.jarvis, "site_graph_file", None) is not None:
+            print(f"# site graph: {default_path}")
 
         # Read and print raw YAML file contents
         with open(default_path, "r") as f:
@@ -780,15 +800,8 @@ class ResourceGraphManager:
         return list(self.resource_graph.get_common_storage().keys())
 
     def show_path(self):
-        """Show the path to the current resource graph file.
-
-        JARVIS's own graph; with a site graph and nothing of JARVIS's own yet,
-        the site graph (read-only).
-        """
+        """Show the path to the one resource graph file JARVIS reads."""
         default_path = self.jarvis.resource_graph_file
-        site_file = getattr(self.jarvis, "site_graph_file", None)
-        if not default_path.exists() and site_file is not None and Path(site_file).exists():
-            default_path = Path(site_file)
 
         if default_path.exists():
             # Print only the path for shell command substitution

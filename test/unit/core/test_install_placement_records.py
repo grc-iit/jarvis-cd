@@ -114,14 +114,14 @@ class TestGraphAnswers(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        # the graph the site publishes (read-only) and JARVIS's own, in its home
+        # no site graph: JARVIS's graph is the one in its site home
         self.site = self.tmp / "resource_graph.yaml"
         self.site.write_text(yaml.safe_dump({"net": {"selected": {}},
                                              "storage": {}}))
         self.graph = self.tmp / "home" / "resource_graph.yaml"
         self._env = {key: os.environ.get(key)
                      for key in ("JARVIS_RESOURCE_GRAPH", "JARVIS_SITE_HOME")}
-        os.environ["JARVIS_RESOURCE_GRAPH"] = str(self.site)
+        os.environ.pop("JARVIS_RESOURCE_GRAPH", None)
         os.environ["JARVIS_SITE_HOME"] = str(self.graph.parent)
 
     def tearDown(self):
@@ -144,6 +144,16 @@ class TestGraphAnswers(unittest.TestCase):
         answers = placement.graph_answers()
         self.assertEqual(answers["check"]["constraint"], "compute_job")
         self.assertEqual(answers["check"]["basis"], "docs")
+
+    def test_with_a_site_graph_answers_stay_in_the_decisions_file(self):
+        os.environ["JARVIS_RESOURCE_GRAPH"] = str(self.site)
+        before = self.site.read_bytes()
+        result = placement.persist_graph_answer("check", _entry("compute_job"))
+        self.assertFalse(result["persisted"])
+        self.assertEqual(result["skipped"], placement.SITE_GRAPH_SKIP)
+        self.assertEqual(self.site.read_bytes(), before)
+        self.assertFalse(self.graph.exists())
+        self.assertNotIn("check", placement.graph_answers())
 
     def test_ask_each_time_and_older_answers_are_not_written(self):
         self.assertFalse(placement.persist_graph_answer(

@@ -1591,6 +1591,46 @@ class JarvisCLI(ArgParse):
         self.add_cmd("rg path", msg="Show path to current resource graph file")
         self.add_args([])
 
+        self.add_cmd("rg proposals", msg="List proposed graph sections not yet confirmed")
+        self.add_args(
+            [
+                {
+                    "name": "json",
+                    "msg": "Emit the proposals as JSON",
+                    "type": bool,
+                    "default": False,
+                    "prefix": "+",
+                }
+            ]
+        )
+
+        self.add_cmd("rg confirm", msg="Write one proposed section into the resource graph")
+        self.add_args(
+            [
+                {
+                    "name": "section",
+                    "msg": "Top-level graph section to confirm, e.g. cpu or net",
+                    "type": str,
+                    "required": True,
+                    "pos": True,
+                },
+                {
+                    "name": "source",
+                    "msg": "Which proposal to confirm when they disagree "
+                           "(collector, sysfs, scheduler_config, rg_build, rg_load, net_set)",
+                    "type": str,
+                    "default": None,
+                },
+                {
+                    "name": "json",
+                    "msg": "Emit the confirm result as JSON",
+                    "type": bool,
+                    "default": False,
+                    "prefix": "+",
+                },
+            ]
+        )
+
         self.add_menu("rg skill", msg="Site skills stored next to the resource graph")
 
         self.add_cmd("rg skill list", msg="List the site skills")
@@ -3894,7 +3934,7 @@ class JarvisCLI(ArgParse):
         from jarvis_cd.core.site_skills import SiteSkills
 
         return SiteSkills(
-            self.jarvis.resource_graph_file,
+            getattr(self.jarvis, "home_graph_file", None) or self.jarvis.resource_graph_file,
             site=bool(getattr(self.jarvis, "resource_graph_is_site", False)),
         )
 
@@ -3985,6 +4025,9 @@ class JarvisCLI(ArgParse):
                     print(f"    scheduler reports (unconfirmed) {seen['partition']}: "
                           f"{seen.get('physical_cores_per_node')} cores/node, "
                           f"{seen.get('threads_per_core')} threads/core")
+                if topology.get("proposal"):
+                    print(f"    proposed as the graph's cpu ({topology['proposal']}): "
+                          "check it with jarvis rg proposals, then jarvis rg confirm cpu")
             mpi = document.get("mpi") or {}
             for candidate in mpi.get("spack_candidates") or []:
                 print(f"  mpi: {candidate['id']} {candidate['constraint']} {candidate['prefix']}")
@@ -4071,6 +4114,62 @@ class JarvisCLI(ArgParse):
         """Show resource graph summary"""
         self._ensure_initialized()
         self.rg_manager.show()
+
+    def rg_proposals(self):
+        """List the proposed graph sections a person has not confirmed yet."""
+        from jarvis_cd.core import graph_proposals
+
+        def text(document):
+            status = document["graph_status"]
+            print(f"graph: {status['graph']} ({status['origin']})")
+            copy_state = status.get("copy") or {}
+            if copy_state.get("source_changed"):
+                print(f"  the site graph {copy_state.get('copy_of')} changed since it "
+                      f"was copied at {copy_state.get('copied_at')}")
+            for leftover in status.get("unused") or []:
+                print(f"  not read: {leftover['path']} ({leftover['why']})")
+            print(f"proposals: {status['proposals']}")
+            sections = document.get("sections") or {}
+            if not sections:
+                print("no proposals: the graph has every collected section")
+                return
+            for name, entry in sections.items():
+                agree = "agree" if entry.get("agree") else "disagree"
+                print(f"{name}: {entry.get('why')} ({agree})")
+                for reason in entry.get("reasons") or []:
+                    print(f"  reason: {reason}")
+                for source, item in (entry.get("alternatives") or {}).items():
+                    print(f"  {source:<17} proposed {item.get('proposed_at')}: "
+                          f"{self._proposal_summary(name, item.get('value'))}")
+                print(f"  confirm: jarvis rg confirm {name}"
+                      + ("" if entry.get("agree") else " --source <source>"))
+
+        self._json_call(graph_proposals.report, text, ensure=self._site_graph_context)
+
+    @staticmethod
+    def _proposal_summary(section: str, value: Any) -> str:
+        if section == "cpu" and isinstance(value, dict):
+            smallest = value.get("smallest") if isinstance(value.get("smallest"), dict) else {}
+            return (f"{smallest.get('physical_cores')} cores/node, "
+                    f"{smallest.get('threads_per_core')} threads/core, "
+                    f"heterogeneous={bool(value.get('heterogeneous'))}")
+        if section == "net" and isinstance(value, dict):
+            return (f"collected on {value.get('collected_on')} "
+                    f"at {value.get('collected_at')}")
+        text = json.dumps(value, sort_keys=True, default=str)
+        return text if len(text) <= 120 else text[:117] + "..."
+
+    def rg_confirm(self):
+        """Write one proposed section into the resource graph."""
+        from jarvis_cd.core import graph_proposals
+
+        def text(document):
+            print(f"confirmed {document['section']} from {document['source']} into "
+                  f"{document['graph']} ({document['written']}, mode {document['mode']})")
+
+        self._json_call(
+            lambda: graph_proposals.confirm(self.kwargs["section"], self.kwargs.get("source")),
+            text, ensure=self._site_graph_context)
 
     def rg_nodes(self):
         """List nodes in resource graph"""

@@ -1,9 +1,9 @@
-"""A site-named graph (JARVIS_RESOURCE_GRAPH) is read-only input.
+"""A site-named graph (JARVIS_RESOURCE_GRAPH) is the one graph, never written implicitly.
 
 JARVIS reads the graph the site publishes, and the skills and site-fact
-answers beside it, but writes its own state (net facts, placement answers,
-saved graphs, skills, site-fact answers, Miniforge, chained Spacks) only in
-its site home (JARVIS_SITE_HOME, else ~/.ppi-jarvis/site).
+answers beside it. What it collects becomes a proposal; its own state
+(proposals, skills, site-fact answers, Miniforge, chained Spacks) lives only
+in its site home (JARVIS_SITE_HOME, else ~/.ppi-jarvis/site).
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert _snapshot(directory) == before, "the site graph's directory changed"
 
 
-def test_site_home_and_own_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_site_home_and_graph_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "root"
     monkeypatch.setenv("JARVIS_ROOT", str(root))
     monkeypatch.delenv("JARVIS_SITE_HOME", raising=False)
@@ -87,19 +87,22 @@ def test_site_home_and_own_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     Jarvis._instance = None
     # with neither, the root is the site record, as before
     assert site_state.site_home() == root
-    assert site_state.own_graph_file() == root / "resource_graph.yaml"
+    assert site_state.graph_file() == root / "resource_graph.yaml"
+    assert site_state.home_graph_file() == root / "resource_graph.yaml"
     assert not site_state.shared_site_home()
 
     # JARVIS_SITE_HOME applies without a site graph too
     home = tmp_path / "home"
     monkeypatch.setenv("JARVIS_SITE_HOME", str(home))
     assert site_state.site_home() == home.resolve()
-    assert site_state.own_graph_file() == home.resolve() / "resource_graph.yaml"
+    assert site_state.graph_file() == home.resolve() / "resource_graph.yaml"
     assert site_state.shared_site_home()
     jarvis = Jarvis.get_instance()
     assert jarvis.resource_graph_file == home.resolve() / "resource_graph.yaml"
     assert method_site_home() == home.resolve()
+    # without a site graph JARVIS writes its graph itself
     saved = persist_net_section({"selected": {"interface": "eth0"}})
+    assert saved["persisted"], saved
     assert Path(saved["path"]) == home.resolve() / "resource_graph.yaml", saved
     Jarvis._instance = None
 
@@ -109,58 +112,50 @@ def test_site_home_and_own_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert site_state.site_home() == (Path.home() / ".ppi-jarvis" / "site").resolve()
 
     monkeypatch.setenv("JARVIS_SITE_HOME", str(graph.parent))
-    with pytest.raises(ValueError, match="never\\s+writes it"):
-        site_state.own_graph_file()
-
-
-def test_merge_and_own_sections_round_trip():
-    site = {"storage": {"a": 1}, "net": {"selected": "ib0"},
-            "install_placement": {"check": _answer("login_limited", NEW),
-                                  "build": _answer("compute_job", OLD, "build")}}
-    own = {"net": {"selected": "eth0"},
-           "install_placement": {"check": _answer("compute_job", OLD),
-                                 "build": _answer("login_limited", NEW, "build")}}
-    merged = site_state.merge_graphs(site, own)
-    assert merged["storage"] == {"a": 1}
-    assert merged["net"] == {"selected": "eth0"}
-    # per phase, the newer answer wins whichever file holds it
-    assert merged["install_placement"]["check"]["constraint"] == "login_limited"
-    assert merged["install_placement"]["build"]["constraint"] == "login_limited"
-
-    kept = site_state.own_sections(site, merged)
-    assert "storage" not in kept
-    assert set(kept["install_placement"]) == {"build"}
-    assert site_state.merge_graphs(site, kept) == merged
+    with pytest.raises(ValueError, match="never writes that graph"):
+        site_state.proposals_file()
 
 
 def test_writers_keep_out_of_the_site_graph_directory(site):
+    from jarvis_cd.core import graph_proposals
+
     directory, graph, home = site
     jarvis = Jarvis.get_instance()
     assert jarvis.site_graph_file == graph.resolve()
-    assert jarvis.resource_graph_file == home / "resource_graph.yaml"
+    # the one graph is the site's; nothing is merged over it
+    assert jarvis.resource_graph_file == graph.resolve()
+    assert jarvis.home_graph_file == home / "resource_graph.yaml"
 
-    saved = persist_net_section({"selected": {"interface": "eth0"}})
-    assert saved["persisted"], saved
-    assert Path(saved["path"]) == home / "resource_graph.yaml"
+    saved = persist_net_section({"selected": {"interface": "eth0"}},
+                                reasons=["net_missing_hosts"])
+    assert not saved["persisted"] and saved["proposed"], saved
+    assert saved["net"]["selected"] == {"interface": "eth0"}
+    assert Path(saved["proposals"]) == home / "graph-proposals.yaml"
+    assert not (home / "resource_graph.yaml").exists()
 
     placed = placement.persist_graph_answer("check", _answer("compute_job", NEW))
-    assert placed["persisted"], placed
+    assert not placed["persisted"] and placed["skipped"] == placement.SITE_GRAPH_SKIP
     answers = placement.graph_answers()
-    assert answers["check"]["constraint"] == "compute_job"
+    assert "check" not in answers
     assert answers["build"]["site_graph"] is True
 
-    effective = jarvis.load_resource_graph()
-    assert effective["storage"] == {"node1": [{"mount": "/site/scratch"}]}
-    assert effective["net"]["selected"] == {"interface": "eth0"}
-    effective["fs"] = [{"mount": "/mine"}]
-    jarvis.save_resource_graph(effective)
-    own = yaml.safe_load((home / "resource_graph.yaml").read_text())
-    # only what differs from the site is JARVIS's to keep
-    assert "storage" not in own and own["fs"] == [{"mount": "/mine"}]
-    assert set(own["install_placement"]) == {"schema_version", "check"}
-    assert jarvis.load_resource_graph()["storage"] == effective["storage"]
+    loaded = jarvis.load_resource_graph()
+    assert loaded["storage"] == {"node1": [{"mount": "/site/scratch"}]}
+    assert loaded["net"]["selected"] == {"interface": "ib0"}
+    loaded["fs"] = [{"mount": "/mine"}]
+    result = jarvis.save_resource_graph(loaded)
+    # a section the graph lacks becomes a proposal; nothing is written
+    assert result["proposed"] == ["fs"]
+    sections = graph_proposals.load()["sections"]
+    assert sections["fs"]["why"] == "missing"
+    assert sections["fs"]["alternatives"]["rg_build"]["value"] == [{"mount": "/mine"}]
+    assert sections["net"]["alternatives"]["collector"]["value"]["selected"] == {
+        "interface": "eth0"}
+    assert sections["net"]["reasons"] == ["net_missing_hosts"]
+    assert not (home / "resource_graph.yaml").exists()
+    assert "fs" not in jarvis.load_resource_graph()
 
-    skills = SiteSkills(jarvis.resource_graph_file, site=True)
+    skills = SiteSkills(jarvis.home_graph_file, site=True)
     skills.set("mine", "# mine\n", description="own")
     listed = {entry["name"]: entry["source"] for entry in skills.listing()["skills"]}
     assert listed == {"queues": "site", "mine": "jarvis"}
@@ -168,7 +163,7 @@ def test_writers_keep_out_of_the_site_graph_directory(site):
     with pytest.raises(JarvisIssueError):
         skills.remove("queues")
 
-    facts = SiteFactStore(jarvis.resource_graph_file)
+    facts = SiteFactStore(jarvis.home_graph_file)
     assert facts.directory == home / "site-facts"
     facts.record_answer("launcher", {"value": "srun"})
     answers = facts.answers()
@@ -181,12 +176,17 @@ def test_writers_keep_out_of_the_site_graph_directory(site):
     assert leftovers == []
 
 
-def test_a_newer_site_answer_is_not_overwritten_by_an_older_one(site):
+def test_placement_answers_are_not_written_beside_a_site_graph(site):
     _directory, _graph, home = site
     result = placement.persist_graph_answer(
-        "build", _answer("login_limited", "2025-01-01T00:00:00Z", "build"))
-    assert not result["persisted"]
+        "build", _answer("login_limited", NEW, "build"))
+    assert not result["persisted"] and result["skipped"] == placement.SITE_GRAPH_SKIP
     assert placement.graph_answers()["build"]["constraint"] == "compute_job"
+    forgotten = [{"scope": "site", "subject": "install_placement.build",
+                  "issue_id": "sha256:" + "c" * 64, "answered_at": OLD}]
+    assert placement.forget_graph_answers(forgotten) == []
+    kept = placement.site_graph_answers_kept(forgotten)
+    assert [entry["phase"] for entry in kept] == ["build"]
     assert not (home / "resource_graph.yaml").exists()
 
 
@@ -194,8 +194,10 @@ def test_site_home_equal_to_the_graph_directory_is_refused(site, monkeypatch):
     directory, _graph, _home = site
     monkeypatch.setenv("JARVIS_SITE_HOME", str(directory))
     result = placement.persist_graph_answer("check", _answer("compute_job", NEW))
-    assert not result["persisted"] and "never" in result["error"]
-    assert not persist_net_section({"selected": {}})["persisted"]
+    assert not result["persisted"]
+    saved = persist_net_section({"selected": {}})
+    assert not saved["persisted"] and not saved["proposed"]
+    assert "never writes that graph" in saved["error"]
 
 LEGACY_NET = [
     {"domain": "enp47s0np0", "fabric": "172.25.0.0/16", "provider": "tcp;ofi_rxm",

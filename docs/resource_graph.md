@@ -30,36 +30,43 @@ The Resource Graph provides:
 
 Set `JARVIS_RESOURCE_GRAPH=<path>` to name a graph the site publishes, shared
 by every JARVIS root on the site (including the per-job roots a relay
-creates). JARVIS treats it as **read-only input**: it may live in a shared
-admin location the person can't or shouldn't write to, so JARVIS never
-writes the file or anything in its directory (no lock, temporary or state
-files).
+creates). It is then **the** graph: JARVIS reads that one file and nothing
+else, with no overlay and no merge. It may live in a shared admin location
+the person can't or shouldn't write to, so JARVIS never writes the file or
+anything in its directory on its own (no lock, temporary or state files).
+Only `jarvis rg confirm` writes it, one section at a time, when the person
+asks (see [Proposals and confirm](#proposals-and-confirm)).
 
-What JARVIS records goes to its own **site home** instead:
+There is one graph per site:
+
+| Setting | The graph JARVIS reads |
+|---------|------------------------|
+| `JARVIS_RESOURCE_GRAPH=<path>` | `<path>`; or the person's site copy (`<site home>/site-graph-copy.yaml`) when it exists and its origin record names this same `<path>` |
+| no site graph | `<site home>/resource_graph.yaml`, which JARVIS writes directly (`rg build`, net collections, placement answers) |
+
+JARVIS keeps its own per-site state in the **site home**:
 
 | Setting | Site home |
 |---------|-----------|
-| `JARVIS_SITE_HOME=<dir>` | `<dir>`, with or without a site graph. It must not be the site graph's directory; JARVIS refuses that. Without a site graph, `<dir>/resource_graph.yaml` is JARVIS's own graph, shared by every root that sets the same `<dir>`; `jarvis init` never creates or resets it. |
+| `JARVIS_SITE_HOME=<dir>` | `<dir>`, with or without a site graph. It must not be the site graph's directory; JARVIS refuses that. Without a site graph, `<dir>/resource_graph.yaml` is the graph, shared by every root that sets the same `<dir>`; `jarvis init` never creates or resets it. |
 | site graph named, `JARVIS_SITE_HOME` unset | `~/.ppi-jarvis/site`, shared by every JARVIS root of this person |
 | neither | the JARVIS root (`JARVIS_ROOT`, default `~/.ppi-jarvis`), as before. |
 
-The site home holds JARVIS's own graph (`<site home>/resource_graph.yaml`),
-its [skills](site-skills.md) (`skills/`), the confirmed
+The site home holds the graph proposals (`graph-proposals.yaml`), the site
+copy and its origin record (`site-graph-copy.yaml`, `site-graph-copy.json`),
+JARVIS's [skills](site-skills.md) (`skills/`), the confirmed
 [site-fact answers](site-facts.md) (`site-facts/`), the Miniforge it installs
 (`miniforge3/`) and the Spacks it chains to a read-only site Spack
-(`spacks/`).
+(`spacks/`). Without a site graph it also holds the graph itself.
 
-JARVIS acts on its own graph overlaid on the site's, one top-level section
-at a time. A section JARVIS wrote (`rg build`, `rg load`, `rg net set|clear`,
-a net collection) wins. Every other section comes from the site graph, so a
-later update the site publishes still applies. JARVIS saves only the
-sections that differ from the site's. `install_placement` answers merge per
-phase, the newer `answered_at` winning. Every reader (placement answers,
-site copies from `software`, the net, `rg show`) reads this effective graph,
-never one file alone; a graph file that exists but can't be parsed is
-reported with its parse error. `jarvis rg path` prints JARVIS's own
-file, or the site file while JARVIS has none. `jarvis rg show` names both
-files and prints the effective graph.
+A `resource_graph.yaml` that an earlier release wrote into the site home
+beside a site graph is no longer read. JARVIS never changes or deletes it;
+`jarvis rg proposals` and `jarvis sched info` name it under `unused` with
+its sections, so a person can confirm what they still want into the graph.
+
+`jarvis rg path` prints the one graph file and `jarvis rg show` prints it.
+A graph file that exists but can't be parsed is reported with its parse
+error.
 
 The site may also publish, beside its graph and read-only:
 
@@ -81,13 +88,82 @@ asks again and installs into the site home.
 
 The graph may also carry an `install_placement` section: the person's
 confirmed answers to where Spack checks and builds run at this site, per
-phase, with `basis`, `answered_by` and `answered_at`. JARVIS writes it into
-its own graph when the person answers, and recommends it (it never applies
-it unasked) to any home that reads this graph. Answers the site graph holds
-are read too, marked `site_graph: true`. `forget-decisions` drops only
-JARVIS's own copy and reports the site graph's answers it keeps under
-`site_graph_kept`. `rg build`, `rg load` and `rg net set|clear` keep the
-section. See [scheduler.md → Install placement](scheduler.md#install-placement-where-checks-and-builds-run).
+phase, with `basis`, `answered_by` and `answered_at`. Without a site graph
+JARVIS writes it into the graph when the person answers, and recommends it
+(it never applies it unasked) to any home that reads this graph. With a
+site graph JARVIS writes nothing there: the answer stays in the decisions
+file, and answers the site graph holds are read, marked `site_graph: true`.
+`forget-decisions` drops only answers JARVIS wrote and reports the site
+graph's answers it keeps under `site_graph_kept`. `rg build`, `rg load` and
+`rg net set|clear` keep the section. See
+[scheduler.md ? Install placement](scheduler.md#install-placement-where-checks-and-builds-run).
+
+### Proposals and confirm
+
+With a site graph, what JARVIS collects never goes into the graph by
+itself. When a collection finds a gap (a top-level section that is
+missing, in the legacy form, missing some hosts, or different from what
+was collected) the collected value becomes a **proposal** in
+`<site home>/graph-proposals.yaml` (mode 0600). Proposals come from:
+
+| Source | When |
+|--------|------|
+| `collector` | a multi-node launch collected the net because the graph's `net` is missing, in the legacy list form or missing hosts; `jarvis rg build` (`net`) |
+| `sysfs` | `jarvis rg build` read each node's CPU topology (`cpu`) |
+| `scheduler_config` | `jarvis sched info` found no CPU shape in the graph and read the scheduler's partitions instead (`cpu`; also without a site graph) |
+| `rg_build`, `rg_load`, `net_set` | `jarvis rg build`, `rg load` or `rg net set|clear` produced any other section that differs from the graph |
+
+Proposals are never read as graph data, so until a person confirms a
+missing or legacy `net`, each multi-node launch collects it again.
+
+```bash
+# What is proposed, and which graph it is for
+jarvis rg proposals
+jarvis rg proposals +json
+
+# Write one proposed section into the graph
+jarvis rg confirm net
+jarvis rg confirm cpu --source sysfs +json
+```
+
+`jarvis rg proposals +json` prints
+`{"schema_version": "jarvis.graph-proposals.v1", "graph_status", "sections"}`.
+`graph_status` (`jarvis.graph-status.v1`) has `graph` (the file read),
+`origin` (`site`, `site_copy` or `jarvis`), `site_graph`, `copy`
+(`copy_of`, `copied_at`, `source_changed`, or null), `unused` (`path`,
+`sections`, `why`) and `proposals` (the proposals file). Each section has
+`why` (`missing`, `legacy_form`, `missing_hosts` or `differs`), `reasons`,
+`alternatives` (per source: `value`, `proposed_at`, `detail`) and `agree`
+(for `cpu`, whether the alternatives agree on
+`smallest.threads_per_core`, `smallest.physical_cores` and
+`heterogeneous`; for other sections, whether they are equal). A section the
+graph already holds with nothing new is left out.
+
+`jarvis rg confirm SECTION` writes that one section and keeps every other
+byte of the file (comments, order, other sections) and its mode and owner:
+it replaces the section's top-level block, or appends it, and checks that
+the result parses to the old graph with only that section changed;
+otherwise it refuses and writes nothing. It also refuses a file with more
+than one YAML document or whose top level is not a mapping. A JSON graph
+is rewritten with two-space indentation. When the alternatives disagree it
+refuses with `graph_proposal_conflict` and lists them; name one with
+`--source`. The written section carries its provenance in a `confirmed`
+key (`source`, `proposed_at`, `confirmed_at`, `detail`); a list section
+gets a top-level `<section>_confirmed` key instead. It prints
+`{"schema_version": "jarvis.graph-confirm.v1", "section", "source",
+"graph", "written", "mode", "proposals"}`, where `written` is `replaced`
+(a new file renamed over the old one), `in_place` (only the file is
+writable) or `site_copy`.
+
+When the person can't write the cluster's file, confirm writes the
+**site copy** instead: `<site home>/site-graph-copy.yaml`, the cluster
+file's exact bytes with the section spliced in and the cluster file's
+mode, plus the origin record `<site home>/site-graph-copy.json`
+(`schema_version: jarvis.site-graph-copy.v1`, `copy_of`, `copied_at`,
+`source_sha256`, `confirmed`). From then on the copy is the graph, as long
+as `JARVIS_RESOURCE_GRAPH` names the file it copies; later confirms splice
+into the copy. `graph_status.copy.source_changed` says when the cluster's
+file has changed since the copy was made.
 
 ### Key Components
 
@@ -136,7 +212,7 @@ localhost
 3. **Device Analysis**: Determines device type, model, and capacity
 4. **Performance Benchmarking**: Measures I/O performance (optional)
 5. **Common Storage Analysis**: Identifies shared mount points across nodes
-6. **Persistent Storage**: Saves results to `~/.ppi-jarvis/resource_graph.yaml`, or, when `JARVIS_RESOURCE_GRAPH` names a site graph, to JARVIS's own graph in the site home (never to the site graph; see [Site-level graph](#site-level-graph-jarvis_resource_graph)). If any node returns no data, nothing is saved and the build fails with a typed issue (`resource_graph_collect_failed` or `resource_graph_collect_partial`, see [Collection failures](resource-graph-network.md#collection-failures))
+6. **Persistent Storage**: Saves results into the graph (`~/.ppi-jarvis/resource_graph.yaml` or the site home's); when `JARVIS_RESOURCE_GRAPH` names a site graph, the sections that differ from it become proposals instead, which `jarvis rg confirm` writes (see [Proposals and confirm](#proposals-and-confirm)). If any node returns no data, nothing is saved and the build fails with a typed issue (`resource_graph_collect_failed` or `resource_graph_collect_partial`, see [Collection failures](resource-graph-network.md#collection-failures))
 
 ## Querying Storage Devices
 

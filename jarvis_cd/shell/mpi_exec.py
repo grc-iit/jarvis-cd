@@ -266,7 +266,8 @@ class LocalMpiExec(LocalExec):
         no net section, misses some launch hosts, or predates UCX
         verification, the net facts are collected on the launch hosts first
         (read-only, inside the allocation) and saved as the graph's net
-        section. A collection that misses a host with no facts, or a
+        section, or, with a site graph, recorded as a ``net`` proposal. A
+        collection that misses a host with no facts, or a
         ``block`` site fact in the fresh facts, refuses the launch with a
         typed issue.
         """
@@ -421,9 +422,10 @@ class LocalMpiExec(LocalExec):
                 details={'stage': 'launch', 'error': str(error)[:500],
                          'collected_at_launch': summary},
             )]) from error
-        # Merge per host into the stored graph (other hosts' facts and the
+        # Merge per host into the stored net (other hosts' facts and the
         # person's override stay); the launch uses the merged selection.
-        persisted = net_util.persist_net_section(fresh, facts=facts)
+        # With a site graph the merged section is a proposal, not a write.
+        persisted = net_util.persist_net_section(fresh, facts=facts, reasons=reasons)
         merged = persisted.pop('net', None)
         if merged is None:
             try:
