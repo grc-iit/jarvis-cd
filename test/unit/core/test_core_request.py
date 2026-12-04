@@ -71,6 +71,14 @@ def test_plan_says_what_ranks_claim():
     assert "exclusive is not set" in plan["meaning"]
 
 
+def test_plan_names_the_partition_or_the_site_default():
+    assert "core) on partition compute" in _plan({"nodes": 1, "ntasks_per_node": 4})["meaning"]
+    plan = _plan({"nodes": 1, "ntasks_per_node": 4, "partition": None})
+    assert plan["meaning"].endswith("on the site's default partition; other jobs may use "
+                                    "the remaining cores (exclusive is not set)")
+    assert "None" not in plan["meaning"]
+
+
 def test_plan_cpus_per_task_rounds_up_to_whole_cores():
     plan = _plan({"nodes": 1, "ntasks_per_node": 4, "cpus_per_task": 3})
     assert plan["cores_per_rank"] == 2 and plan["cores_claimed_per_node"] == 8

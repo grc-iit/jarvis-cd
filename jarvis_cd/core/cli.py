@@ -2440,8 +2440,9 @@ class JarvisCLI(ArgParse):
         else:
             print(f"Plan {document['plan_sha256']} for {document['pipeline_id']} "
                   f"(execution {document['execution_id']}): {document['scheduler']} "
-                  f"{document['nodes']} node(s), partition {document['partition']}, "
-                  f"time {document['time']}")
+                  f"{document['nodes']} node(s), "
+                  f"partition {document['partition'] or 'the site default'}, "
+                  f"time {document['time'] or 'the site default'}")
             for component in document["components"]:
                 print(f"  {component['id']} ({component['package']}): "
                       f"{component['nodes']} node(s), ranks {component['ranks']}, "
