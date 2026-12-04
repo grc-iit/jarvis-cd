@@ -24,7 +24,9 @@ version, modules, implies, whether it fits the package's needs (its version
 range, repo namespace, MPI and variants) and why; ``recommended`` is the
 best copy that fits, else the Spack build, with the reason. The answer is
 recorded per site (the decisions store), so the question is not asked again
-for the same needs; one an earlier JARVIS filed under the query's repo
+while the chosen copy is still found and still fits the package's needs,
+even when the query's text changes (:func:`recorded_fit`); one an earlier
+JARVIS filed under the query's repo
 namespace is read and re-filed under the package name. Choosing a
 copy makes the package's ``install_method`` ``site``: :func:`site_run` loads
 those modules (or ``spack load``s that site install) into the pipeline's env,
@@ -1370,14 +1372,20 @@ def site_copy_issue(package: str, needs: Needs, copies: Sequence[Mapping[str, An
 
     ``asked_site``: the package asks for ``install_method: site`` with no
     copy chosen, so it is asked even when no copy was found (then building
-    with Spack is the one option).
+    with Spack is the one option). Without it and with no copy, it is asked
+    only because an earlier answer's copy is gone (:func:`recorded_fit`).
     """
     candidates, recommended, reason = candidates_for(copies, needs)
     labels = "; ".join(c["label"] for c in candidates if c["id"] != "spack_build")
     pick = next(c for c in candidates if c["id"] == recommended)
     count = len(candidates) - 1
     query = " ".join(shlex.split(needs.query))
-    if asked_site and not count:
+    if not count and not asked_site:
+        question = (
+            f"No copy of {package} was found on this site (modules, site Spack and "
+            f"resource graph searched). Build {query} with Spack?"
+        )
+    elif asked_site and not count:
         question = (
             f"{', '.join(pkg_ids)} asks to use the site's own copy of {package} "
             f"(install_method: site), but no copy is chosen for it, and none was found "
@@ -1402,7 +1410,8 @@ def site_copy_issue(package: str, needs: Needs, copies: Sequence[Mapping[str, An
         answerable=True,
         hint=("answers.json: {issue_id: '<candidate id or constraint>'} or {issue_id: "
               "{constraint, answered_by, basis}}; the answer is recorded for this site "
-              f"and package; `jarvis ppl install --forget {package}` asks again"),
+              "and package, and stands while its copy is found and fits the package's "
+              f"needs; `jarvis ppl install --forget {package}` asks again"),
         identity_keys=[str(c["constraint"]) for c in candidates] + [f"needs:{needs.key()}"],
     )
     issue.update(
@@ -1610,6 +1619,75 @@ def _recorded(decisions: Decisions, package: str, needs: Needs,
     return None
 
 
+def _latest_answer(decisions: Decisions, package: str,
+                   legacy: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The package's most recent ``site_copy`` answer, for any needs."""
+    entries = [entry for name in (package, legacy) if name
+               for entry in decisions.package_entries(name)
+               if entry.get("kind") == KIND and entry.get("constraint")]
+    if not entries:
+        return None
+    return max(enumerate(entries),
+               key=lambda item: (str(item[1].get("answered_at") or ""), item[0]))[1]
+
+
+def _answered_needs(entry: Mapping[str, Any],
+                    site_mpi_entry: Mapping[str, Any]) -> Optional[Needs]:
+    """The needs an answer was given for, read back from its ``needs`` key."""
+    query = str(entry.get("needs") or "").split(" [site mpi ", 1)[0].strip()
+    if not query:
+        return None
+    try:
+        return _needs(query, site_mpi_entry)
+    except ValueError:
+        return None
+
+
+def recorded_fit(entry: Mapping[str, Any], copies: Sequence[Mapping[str, Any]],
+                 needs: Needs, site_mpi_entry: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Whether a recorded ``site_copy`` answer still stands for ``needs``, and why.
+
+    The answer was given for other needs (the package's query changed). A
+    chosen copy stands while the search still finds it and it fits ``needs``
+    (:func:`evaluate`, the check behind each option's ``fits``). A Spack build
+    stands unless a copy that did not fit the needs it was chosen for fits
+    ``needs`` now: an option the person was never offered.
+    """
+    constraint = str(entry["constraint"])
+    if constraint == SPACK_BUILD:
+        answered = _answered_needs(entry, site_mpi_entry)
+        for copy in copies:
+            if answered is None:
+                break
+            fits, why = evaluate(copy, needs)
+            if fits and not evaluate(copy, answered)[0]:
+                return False, (f"building with Spack was chosen for "
+                               f"{' '.join(shlex.split(answered.query))}, which the site's "
+                               f"copy {_constraint(copy)} did not fit; it fits the "
+                               f"package's needs now ({why})")
+        return True, "building with Spack fits any query, and no site copy newly fits it"
+    copy = next((item for item in copies if _constraint(item) == constraint), None)
+    if copy is None:
+        return False, (f"the recorded copy {constraint} is gone: the site search "
+                       "(modules, site Spack and resource graph) no longer finds it")
+    fits, why = evaluate(copy, needs)
+    if not fits:
+        return False, f"the recorded copy {constraint} no longer fits the package's needs: {why}"
+    return True, f"the recorded copy {constraint} still fits the package's needs: {why}"
+
+
+def _carry(decisions: Decisions, issue: Mapping[str, Any], entry: Mapping[str, Any],
+           needs: Needs, site: Optional[Mapping[str, Any]], candidate_id: str,
+           why: str) -> None:
+    """Record a standing answer for the current needs, keeping who gave it and when."""
+    answer = {key: entry[key] for key in ("constraint", "answered_at", "answered_by", "basis")
+              if entry.get(key) is not None}
+    decisions.record(issue, answer, {"candidate_id": candidate_id, "needs": needs.key(),
+                                     "site": dict(site) if site is not None else None,
+                                     "carried_from": entry.get("issue_id"),
+                                     "carried_at": _utc_now(), "carried_because": why})
+
+
 def _refile(decisions: Decisions, legacy: str, package: str, entry: Mapping[str, Any],
             context=None) -> None:
     with decisions.locked():
@@ -1771,6 +1849,31 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
             found, searched_where = find_site_copies(package, gate=gate, blocked=blocked)
             searches[package] = (found, searched_where, blocked)
         copies, searched, blocked = searches[package]
+        previous = _latest_answer(decisions, package, legacy)
+        stale_reason: Optional[str] = None
+        if previous is not None:
+            stands, why = recorded_fit(previous, copies, needs, site_mpi_entry)
+            if stands:
+                issue = site_copy_issue(package, needs, copies, searched, pkg_ids,
+                                        context.decisions_path, asked_site=asked_site)
+                chosen = next(c for c in issue["candidates"]
+                              if c["constraint"] == previous["constraint"])
+                site = None if chosen["constraint"] == SPACK_BUILD else _site_payload(chosen)
+                _carry(decisions, issue, previous, needs, site, chosen["id"], why)
+                context.note_decision(issue, previous, source="decisions_file",
+                                      path=decisions.path, package=package)
+                for pkg_def in pkg_defs:
+                    apply_choice(pkg_def, chosen["constraint"], site,
+                                 f"the site's recorded answer: {why}", issue["issue_id"])
+                for pkg_id in pkg_ids:
+                    summary["packages"][pkg_id] = {
+                        "status": "recorded", "choice": chosen["constraint"],
+                        "issue_id": issue["issue_id"], "spec_name": package,
+                        "carried_from": previous.get("issue_id"), "why": why}
+                context.log(f"[{_utc_now()}] site copies: {package}: the answer "
+                            f"{previous.get('issue_id')} stands for {needs.key()!r}: {why}\n")
+                continue
+            stale_reason = why
         own = [(copy, where) for copy in copies
                for where in [_own_build(copy, own_hashes)] if where]
         if own and not asked_site:
@@ -1793,7 +1896,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
                     "status": "failed", "spec_name": package, "blocked_by": "spack_health",
                     "issues": list(blocked)}
             continue
-        if not copies and not asked_site:
+        if not copies and not asked_site and stale_reason is None:
             fact = none_fact(package, needs, searched, pkg_ids)
             summary["facts"].append(fact)
             facts = getattr(context, "site_copy_facts", None)
@@ -1805,7 +1908,7 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
                     "status": "none_found", "spec_name": package, "fact": fact["issue_id"]}
             context.log(f"[{_utc_now()}] site copies: {fact['question']}\n")
             continue
-        if not asked_site and all_mismatched(copies, needs):
+        if not asked_site and stale_reason is None and all_mismatched(copies, needs):
             # the site has the package, each copy known to be another build:
             # a fact, not a question, and the Spack path builds the query
             fact = mismatch_fact(package, needs, copies, searched, pkg_ids)
@@ -1821,20 +1924,16 @@ def resolve_site_copies(ppl, context) -> Dict[str, Any]:
             continue
         issue = site_copy_issue(package, needs, copies, searched, pkg_ids,
                                 context.decisions_path, asked_site=asked_site)
-        previous = [entry for name in (package, legacy) if name
-                    for entry in decisions.package_entries(name)]
-        for entry in previous:
-            if entry.get("kind") == KIND and entry.get("constraint"):
-                issue["supersedes"] = entry.get("issue_id")
-                issue["previous_answer"] = entry.get("constraint")
-                stale = {"issue_id": entry.get("issue_id"), "subject": SUBJECT,
-                         "scope": "package", "constraint": entry.get("constraint"),
-                         "path": str(decisions.path), "answered_at": entry.get("answered_at"),
-                         "superseded_by": issue["issue_id"],
-                         "reason": "the package's needs changed, so the question changed"}
-                if stale not in context.stale_decisions:
-                    context.stale_decisions.append(stale)
-                break
+        if previous is not None and stale_reason is not None:
+            issue["supersedes"] = previous.get("issue_id")
+            issue["previous_answer"] = previous.get("constraint")
+            issue["previous_reason"] = stale_reason
+            stale = {"issue_id": previous.get("issue_id"), "subject": SUBJECT,
+                     "scope": "package", "constraint": previous.get("constraint"),
+                     "path": str(decisions.path), "answered_at": previous.get("answered_at"),
+                     "superseded_by": issue["issue_id"], "reason": stale_reason}
+            if stale not in context.stale_decisions:
+                context.stale_decisions.append(stale)
         answer = context.answer_for(issue)
         if answer is None:
             context.raise_issue(issue)

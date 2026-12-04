@@ -52,7 +52,7 @@ as long as the evidence does, at check time and at launch alike.
 | `details.pick` | what JARVIS would use: `data`, `control`, `flavour`, `consequence_if_wrong[]` |
 | `details.probes[]` | read-only commands an agent may run on the nodes, each with `command` and `why` |
 | `details.answer` | `field`, accepted `values`, the `command`, an `answers_file` example, `answers_flag`, `suppressed_while` |
-| `details.previous_answer` | when the evidence changed: the old answer's `issue_id`, `evidence_digest`, `value`, `reason`, `set_by`, `set_at` |
+| `details.previous_answer` | when the evidence changed and the answer no longer stands: the old answer's `issue_id`, `evidence_digest`, `value`, `reason`, `set_by`, `set_at`; `details.previous_reason` says why |
 | `supersedes` | the old answer's `issue_id` |
 | `candidates[]` | every network with `rank`, `cidr`, `interface`, `kind`, `speed_mbps`, `picked_as`, and `why` it ranks there (or why it is excluded) |
 | `remedy` | `jarvis rg facts answer <issue_id> --value accept --reason <why>`, or `jarvis rg net set ...` |
@@ -229,10 +229,15 @@ names a site graph, else the JARVIS root:
   .lock            # flock taken around every write
 ```
 
-An answer suppresses its question only while the current evidence digest
-equals the recorded one. When the evidence changes, the new question carries
-`details.previous_answer` and `supersedes`, and the old `issue_id` is
-refused as stale.
+An answer suppresses its question while the current evidence digest equals
+the recorded one. When the evidence changes, the answer still stands while
+JARVIS's pick is the same network for each role and every uncertainty the
+report now names was one the person saw when answering; its `confirmed`
+entry then carries `stands_because` and `current_evidence_digest`.
+Otherwise the new question carries `details.previous_answer`, `supersedes`,
+and `previous_reason` (also in `details`): the pick that changed, the new
+uncertainty, or that the answered question is no longer on record. The old
+`issue_id` is refused as stale.
 
 A site may publish confirmed answers beside its graph, in
 `<dir of JARVIS_RESOURCE_GRAPH>/site-facts/answers.yaml` (same layout).

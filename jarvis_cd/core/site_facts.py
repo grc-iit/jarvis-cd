@@ -23,8 +23,11 @@ the run proceed and attach the issue to its record.
 An answer is validated deterministically against the facts, recorded per
 site next to the resource graph (``<graph dir>/site-facts/answers.yaml``)
 with ``source: person`` and the reason, and suppresses the question while
-the evidence digest stays the same. Changed evidence asks again, naming the
-previous answer.
+the evidence digest stays the same. On changed evidence the answer still
+stands while JARVIS's pick is the same network for each role and no
+uncertainty appeared that the person did not see (``stands_because``);
+otherwise JARVIS asks again, naming the previous answer and the concrete
+reason (``previous_reason``).
 
 The first fact is ``net.launch``: the MPI launch network chosen from the
 resource graph's ``net`` section.
@@ -41,7 +44,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from jarvis_cd.core.issues import JarvisIssueError, make_jarvis_issue
 
@@ -678,7 +681,8 @@ def net_launch_issue(
                                                 "set_by": "<person>",
                                                 "proposed_by": "<agent>"}},
                 "answers_flag": "jarvis rg facts answer --answers <answers.json>",
-                "suppressed_while": "evidence_digest is unchanged",
+                "suppressed_while": "JARVIS's pick is unchanged and no new uncertainty "
+                                    "appears",
             },
         },
         candidates=_candidates(net),
@@ -699,6 +703,44 @@ def net_launch_issue(
 # --------------------------------------------------------------------------
 # Reports and answers
 # --------------------------------------------------------------------------
+
+
+def _pick_label(value: Any) -> str:
+    if isinstance(value, dict):
+        return str(value.get("cidr") or value.get("interface") or value.get("name") or "?")
+    return "none" if value is None else str(value)
+
+
+def answer_fit(store: "SiteFactStore", answer: Dict[str, Any],
+               issue: Dict[str, Any]) -> Tuple[bool, str]:
+    """Whether a ``net.launch`` answer given on other evidence still stands, and why.
+
+    The person confirmed JARVIS's pick against the uncertainties then named.
+    It stands while the pick is the same network for each role and no
+    uncertainty appeared that the person did not see.
+    """
+    asked = store.asked(str(answer.get("issue_id") or ""))
+    if asked is None:
+        return False, (f"the question it answered ({answer.get('issue_id')}) is no longer "
+                       "on record, so JARVIS can't tell what was confirmed")
+    then = (asked.get("issue") or {}).get("details") or {}
+    now = issue["details"]
+    changed = [
+        f"{role} {_pick_label((then.get('pick') or {}).get(role))} -> "
+        f"{_pick_label(now['pick'].get(role))}"
+        for role in ("data", "control")
+        if _pick_label((then.get("pick") or {}).get(role)) != _pick_label(now["pick"].get(role))
+    ]
+    if changed:
+        return False, "JARVIS's pick changed since it was confirmed: " + "; ".join(changed)
+    seen = set(answer.get("reasons") or [r.get("code") for r in then.get("reasons") or []])
+    new = [r for r in now.get("reasons") or [] if r.get("code") not in seen]
+    if new:
+        return False, ("an uncertainty appeared since it was confirmed: "
+                       + "; ".join(str(r.get("message") or r.get("code")) for r in new))
+    return True, (f"JARVIS's pick (data {_pick_label(now['pick'].get('data'))}, control "
+                  f"{_pick_label(now['pick'].get('control'))}) is unchanged and no new "
+                  "uncertainty appeared")
 
 
 def site_fact_report(
@@ -734,7 +776,10 @@ def site_fact_report(
     issue = evaluated["issue"]
     if issue is not None:
         answer = answers.get(NET_LAUNCH)
-        if answer and answer.get("evidence_digest") == evaluated["evidence_digest"]:
+        same = bool(answer) and answer.get("evidence_digest") == evaluated["evidence_digest"]
+        stands, why = (True, None) if same else (
+            answer_fit(store, answer, issue) if answer else (False, None))
+        if answer and stands:
             document["confirmed"].append({
                 "fact": NET_LAUNCH,
                 "issue_id": answer.get("issue_id"),
@@ -745,6 +790,8 @@ def site_fact_report(
                 "set_at": answer.get("set_at"),
                 "source": answer.get("source"),
                 "reasons": [r["code"] for r in evaluated["reasons"]],
+                **({} if same else {"stands_because": why,
+                                    "current_evidence_digest": evaluated["evidence_digest"]}),
             })
         else:
             if answer:
@@ -753,7 +800,9 @@ def site_fact_report(
                     for key in ("issue_id", "evidence_digest", "value", "reason",
                                 "set_by", "set_at")
                 }
+                issue["details"]["previous_reason"] = why
                 issue["supersedes"] = answer.get("issue_id")
+                issue["previous_reason"] = why
             document["issues"].append(issue)
             if record:
                 store.record_asked(issue, {
@@ -1196,12 +1245,12 @@ def launch_advisories(report: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
 SITE_FACTS_FILE = "site-facts.json"
 RECORD_SITE_FACTS_BUDGET = 24_000
 _SLIM_DETAILS = ("schema_version", "fact", "severity", "blocking", "stage",
-                 "evidence_digest", "pick", "answer", "previous_answer")
+                 "evidence_digest", "pick", "answer", "previous_answer", "previous_reason")
 _SLIM_REASON = ("code", "severity", "roles", "message", "consequence", "plan",
                 "hosts", "setting", "value", "cause")
 _SLIM_CANDIDATE = ("value", "cidr", "kind", "speed_mbps", "rank", "picked_as", "usable")
 _MINIMAL_ISSUE = ("schema_version", "issue_id", "kind", "subject", "field", "severity",
-                  "blocking", "reason_codes", "supersedes", "remedy")
+                  "blocking", "reason_codes", "supersedes", "previous_reason", "remedy")
 
 
 def _json_size(value: Any) -> int:
