@@ -315,8 +315,7 @@ def test_pbsnodes_fill_node_keys_and_a_routing_queue_gets_the_server_nodes():
     assert prod["nodes_source"]["command"] == "pbsnodes -a"  # -F json failed
     assert prod["nodes_source"]["fields"]["gpus_per_node"] == "resources_available.ngpus"
     assert "error" not in prod["nodes_source"]
-    assert set(prod["nodes_unknown"]) == {"sockets_per_node", "cores_per_socket",
-                                          "threads_per_core", "physical_cores_per_node"}
+    assert prod["nodes_unknown"] == []  # partitions carry no topology
 
 
 def test_pbsnodes_json_merges_vnodes_and_torque_reads_np_gpus_physmem():

@@ -3971,10 +3971,20 @@ class JarvisCLI(ArgParse):
                 print(f"  {str(part['partition']):<14} default={part.get('default')} "
                       f"idle={node('idle_nodes')}/{node('total_nodes')}{scope} "
                       f"cpus/node={node('cpus_per_node')} "
-                      f"cores/node={node('physical_cores_per_node')} "
                       f"gpus/node={node('gpus_per_node')} "
                       f"max_time={part.get('max_time')} "
                       f"nodes={limit('min_nodes')}-{limit('max_nodes')}")
+            topology = document.get("cpu_topology") or {}
+            if topology.get("source"):
+                print(f"  cpu: {topology.get('physical_cores_per_node')} cores/node, "
+                      f"{topology.get('threads_per_core')} threads/core "
+                      f"(resource graph {topology.get('graph')})")
+            else:
+                print(f"  cpu: unknown: {topology.get('unknown')}")
+                for seen in (topology.get("scheduler_reports") or {}).get("partitions") or []:
+                    print(f"    scheduler reports (unconfirmed) {seen['partition']}: "
+                          f"{seen.get('physical_cores_per_node')} cores/node, "
+                          f"{seen.get('threads_per_core')} threads/core")
             mpi = document.get("mpi") or {}
             for candidate in mpi.get("spack_candidates") or []:
                 print(f"  mpi: {candidate['id']} {candidate['constraint']} {candidate['prefix']}")

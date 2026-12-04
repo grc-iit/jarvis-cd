@@ -410,7 +410,7 @@ While a job is pending, `execution get|status +json` carries
 | `reason` | Slurm's pending reason (e.g. `Resources`, `Priority`, `QOSMaxJobsPerUserLimit`) |
 | `reason_kind` | `resources`, `limit`, `job_hold` or `other` |
 | `estimated_start`, `starts_in_s` | the scheduler's start estimate, when it has one |
-| `partitions[]` | every other partition that is `up`: `partition`, `default`, `available`, `idle_nodes`, `allocated_nodes`, `other_nodes`, `total_nodes`, `max_time`, `max_time_s`, `cpus_per_node`, `physical_cores_per_node`, `threads_per_core`, `memory_mb_per_node`, `gres`, and `fits` (enough idle nodes now and a long enough time limit), sorted with fitting partitions first |
+| `partitions[]` | every other partition that is `up`: `partition`, `default`, `available`, `idle_nodes`, `allocated_nodes`, `other_nodes`, `total_nodes`, `max_time`, `max_time_s`, `cpus_per_node`, `memory_mb_per_node`, `gres`, and `fits` (enough idle nodes now and a long enough time limit), sorted with fitting partitions first |
 | `move_supported` | whether `execution move` works for this provider |
 
 When the job leaves the queue, the block stays with `state: left_queue`.
@@ -1314,9 +1314,9 @@ may float over the node's CPUs. JARVIS's launchers add no binding, since
 binding to cores 0..N would collide with another job's ranks on a shared
 node.
 
-**The facts behind it.** `sched info` gives each partition's
-`sockets_per_node`, `cores_per_socket`, `threads_per_core` and
-`physical_cores_per_node` from `sinfo`. The resource graph's `cpu` section
+**The facts behind it.** The nodes' topology has one source, the
+resource graph JARVIS places ranks from (`jarvis_cd.core.cpu_topology`);
+partitions carry none. The resource graph's `cpu` section
 (`jarvis.resource-graph.cpu.v1`) holds what the collector read from
 `/sys/devices/system/cpu` on each node it ran on: `hosts.<host>` with
 `cpus`, `sockets`, `cores_per_socket`, `physical_cores`, `threads_per_core`
@@ -1329,8 +1329,9 @@ A Slurm run's plan (`ppl submit +plan`) carries `cores`
 
 | Field | Meaning |
 |-------|---------|
-| `partition`, `source` | the submit partition (else the default), and where its topology came from: `sinfo`, `resource_graph.cpu`, or `null` when unknown |
-| `sockets_per_node`, `cores_per_socket`, `threads_per_core`, `physical_cores_per_node`, `cpus_per_node`, `heterogeneous` | that topology |
+| `partition`, `source`, `graph` | the submit partition (else the default), where its topology came from (`resource_graph.cpu`, or `null` when unknown), and the graph read |
+| `sockets_per_node`, `cores_per_socket`, `threads_per_core`, `physical_cores_per_node`, `cpus_per_node`, `heterogeneous` | that topology: the graph's smallest node |
+| `unknown`, `scheduler_reports` | why the topology is unknown, and the scheduler's configuration for the partition (`confirmed: false`): evidence to confirm into the graph, never used for sizing |
 | `ranks_per_node`, `cpus_per_task` | the request |
 | `ntasks_per_core`, `ntasks_per_core_source` | `1` from `jarvis`, the person's value from `pipeline.scheduler` (or `.sbatch_args`), or `unset` when no ranks are requested |
 | `cores_per_rank`, `cores_claimed_per_node`, `fits` | whole cores per rank, per node, and whether they fit the partition's cores (`null` when unknown or the person chose the mapping) |

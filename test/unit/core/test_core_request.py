@@ -8,10 +8,22 @@ from jarvis_cd.core.queues import core_request
 from jarvis_cd.util.placement import cpu_topology, node_threads_per_core
 from jarvis_cd.util.resource_graph import ResourceGraph, merge_cpu_facts
 
-ARES_COMPUTE = {
-    "partition": "compute", "default": True, "sockets_per_node": 2,
+ARES_GRAPH = {
+    "schema_version": "jarvis.cpu-topology.v1", "source": "resource_graph.cpu",
+    "graph": "/site/resource_graph.yaml", "sockets_per_node": 2,
     "cores_per_socket": 10, "threads_per_core": 2, "physical_cores_per_node": 20,
-    "cpus_per_node": 40, "heterogeneous": False,
+    "cpus_per_node": 40, "heterogeneous": False, "unknown": None,
+    "scheduler_reports": None,
+}
+NO_CPU = {
+    "schema_version": "jarvis.cpu-topology.v1", "source": None,
+    "graph": "/site/resource_graph.yaml", "sockets_per_node": None,
+    "cores_per_socket": None, "threads_per_core": None, "physical_cores_per_node": None,
+    "cpus_per_node": None, "heterogeneous": None,
+    "unknown": "the resource graph /site/resource_graph.yaml has no cpu section "
+               "(jarvis rg build)",
+    "scheduler_reports": {"confirmed": False, "partitions": [
+        {"partition": "compute", "threads_per_core": 2, "physical_cores_per_node": 20}]},
 }
 
 
@@ -43,14 +55,14 @@ def test_person_mapping_wins(tmp_path):
         "source"] == "pipeline.scheduler"
 
 
-def _plan(spec, nodes=2, facts=(ARES_COMPUTE,)):
-    with patch("jarvis_cd.core.queues.partition_facts", return_value=list(facts)):
-        return cores_plan("slurm", spec, nodes)
+def _plan(spec, nodes=2, topology=ARES_GRAPH):
+    with patch("jarvis_cd.core.cpu_topology.cpu_topology", return_value=dict(topology)):
+        return cores_plan("slurm", {"partition": "compute", **spec}, nodes)
 
 
 def test_plan_says_what_ranks_claim():
     plan = _plan({"nodes": 2, "ntasks_per_node": 16})
-    assert plan["source"] == "sinfo" and plan["partition"] == "compute"
+    assert plan["source"] == "resource_graph.cpu" and plan["partition"] == "compute"
     assert plan["ntasks_per_core"] == 1 and plan["ntasks_per_core_source"] == "jarvis"
     assert plan["cores_per_rank"] == 1
     assert plan["cores_claimed_per_node"] == 16
@@ -73,11 +85,12 @@ def test_plan_flags_more_ranks_than_cores():
 def test_plan_person_opt_out_and_unknown_topology():
     plan = _plan({"nodes": 1, "ntasks_per_node": 24, "ntasks_per_core": False})
     assert plan["fits"] is None and plan["ntasks_per_core_source"] == "pipeline.scheduler"
-    with patch("jarvis_cd.core.resource_graph.ResourceGraphManager",
-               side_effect=RuntimeError("no graph")):
-        plan = _plan({"nodes": 1, "ntasks_per_node": 4}, facts=())
+    plan = _plan({"nodes": 1, "ntasks_per_node": 4}, topology=NO_CPU)
     assert plan["source"] is None and plan["fits"] is None
-    assert "topology unknown" in plan["meaning"]
+    assert plan["cores_per_rank"] is None and plan["threads_per_core"] is None
+    assert "has no cpu section" in plan["meaning"]
+    # the scheduler's configuration is carried as unconfirmed evidence, never sized from
+    assert plan["scheduler_reports"]["confirmed"] is False
 
 
 def _fake_sysfs(root: Path, siblings: int, cores: int, sockets: int) -> None:
@@ -120,3 +133,48 @@ def test_graph_cpu_merges_per_host_and_round_trips(tmp_path):
     loaded = ResourceGraph()
     loaded.load_from_file(path, quiet=True)
     assert loaded.cpu == merged
+
+
+def _graph_at(tmp_path, document):
+    from types import SimpleNamespace
+
+    own = tmp_path / "resource_graph.yaml"
+    own.write_text("{}\n")
+    return SimpleNamespace(resource_graph_file=own, site_graph_file=None,
+                           load_resource_graph=lambda: document)
+
+
+def test_cpu_topology_comes_from_the_graph_only(tmp_path):
+    from jarvis_cd.core import cpu_topology as module
+
+    graph = {"cpu": {"smallest": {"cpus": 40, "sockets": 2, "cores_per_socket": 10,
+                                  "physical_cores": 20, "threads_per_core": 2},
+                     "heterogeneous": False}}
+    with patch("jarvis_cd.core.config.Jarvis.get_instance",
+               return_value=_graph_at(tmp_path, graph)), \
+            patch("shutil.which", return_value="/usr/bin/sinfo"):
+        found = module.cpu_topology("compute")
+    assert found["source"] == "resource_graph.cpu" and found["unknown"] is None
+    assert (found["threads_per_core"], found["physical_cores_per_node"]) == (2, 20)
+    assert found["scheduler_reports"] is None
+
+
+def test_cpu_topology_without_a_cpu_section_is_unknown_with_scheduler_evidence(tmp_path):
+    from types import SimpleNamespace
+
+    from jarvis_cd.core import cpu_topology as module
+
+    listing = SimpleNamespace(returncode=0, stdout="compute*|2|10|2\ndebug|2|10|2\n")
+    with patch("jarvis_cd.core.config.Jarvis.get_instance",
+               return_value=_graph_at(tmp_path, {"storage": {}})), \
+            patch("shutil.which", return_value="/usr/bin/sinfo"), \
+            patch("jarvis_cd.core.queues.run_query", return_value=(listing, None)):
+        found = module.cpu_topology("compute")
+    assert found["source"] is None and found["threads_per_core"] is None
+    assert found["unknown"].endswith("has no cpu section (jarvis rg build)")
+    reports = found["scheduler_reports"]
+    assert reports["confirmed"] is False and "never used for sizing" in reports["what"]
+    assert reports["partitions"] == [{"partition": "compute", "sockets_per_node": 2,
+                                      "cores_per_socket": 10, "threads_per_core": 2,
+                                      "physical_cores_per_node": 20,
+                                      "heterogeneous": False}]
