@@ -167,6 +167,12 @@ def _int(value: Any) -> Optional[int]:
         return None
 
 
+def _partition_said(topology: Mapping[str, Any]) -> str:
+    """The partition a cores meaning names: the one the spec asks, else the site's default."""
+    named = topology.get("partition")
+    return f"partition {named}" if named else "the site's default partition"
+
+
 def cores_plan(provider: str, spec: Mapping[str, Any], nodes: Optional[int]) -> Dict[str, Any]:
     """What a run's request claims per node, in physical cores.
 
@@ -194,7 +200,7 @@ def cores_plan(provider: str, spec: Mapping[str, Any], nodes: Optional[int]) -> 
     if claimed is not None and cores:
         meaning = (f"each rank claims {cores_per_rank} whole core(s): {ranks_per_node} "
                    f"ranks per node claim {claimed} of the {cores} physical cores "
-                   f"({per_core} hardware thread(s) per core) on {topology['partition']}")
+                   f"({per_core} hardware thread(s) per core) on {_partition_said(topology)}")
         if fits is False:
             meaning += "; Slurm refuses the submit (too few cores per node)"
         elif not spec.get("exclusive") and claimed < cores:
