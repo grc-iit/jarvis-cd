@@ -2068,9 +2068,24 @@ class Pipeline:
         return ExecutionStore(executions_dir, self.name)
 
     def get_execution(self, execution_id: str) -> ExecutionRecord:
-        """Return the latest durable state for one exact execution identity."""
+        """Return the latest durable state for one exact execution identity.
+
+        A scheduler job that ended with a nonzero code also gets
+        ``metadata.scheduler_end`` once (``jarvis.scheduler.end.v1``): how the
+        scheduler itself says it ended, such as Slurm's ``TO``/``TimeLimit``.
+        """
         store = self._execution_store()
         record = store.get(execution_id)
+        if (
+            record.mode == "scheduler"
+            and record.terminal
+            and record.submitted
+            and record.scheduler_provider is not None
+            and record.scheduler_native_id is not None
+            and record.return_code not in (None, 0)
+            and "scheduler_end" not in record.metadata
+        ):
+            return self._record_scheduler_end(store, record)
         if (
             record.mode != "scheduler"
             or record.terminal
@@ -2129,6 +2144,8 @@ class Pipeline:
         if reconciliation is not None:
             observation_document["reconciliation"] = reconciliation
         metadata: Dict[str, Any] = {"scheduler_observation": observation_document}
+        if observation.end is not None:
+            metadata["scheduler_end"] = observation.end
         if queue_facts is not None:
             metadata["queue"] = queue_facts
         elif (
@@ -2162,6 +2179,25 @@ class Pipeline:
             if latest.terminal:
                 return latest
             raise
+
+    def _record_scheduler_end(self, store, record: ExecutionRecord) -> ExecutionRecord:
+        """Keep how the scheduler says a job that already ended ended, once.
+
+        The job's entry finalizes the record itself, before the scheduler
+        finishes the job, so a time limit or a cancel shows only as a TERM
+        and an exit code there. The queue's own end state names it.
+        """
+        from jarvis_cd.core.scheduler import observe_scheduler_end
+
+        try:
+            end = observe_scheduler_end(
+                str(record.scheduler_provider), str(record.scheduler_native_id)
+            )
+            if end is None:
+                return record
+            return store.update(record.execution_id, metadata={"scheduler_end": end})
+        except Exception:
+            return record
 
     def _reconcile_vanished_job(
         self, store, record: ExecutionRecord
