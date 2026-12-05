@@ -384,6 +384,26 @@ A terminal state is committed into the same durable execution record, with
 `reconciliation` when JARVIS had to infer the outcome). Generic query errors
 never terminalize the execution.
 
+### How the scheduler says a job ended
+
+The scheduler's own end state is kept as `metadata.scheduler_end`
+(`jarvis.scheduler.end.v1`), so a caller can tell a time limit from a cancel
+or a failure without reading log text:
+
+| Field | Meaning |
+|-------|---------|
+| `native_state`, `native_reason` | the scheduler's own codes; for Slurm, squeue's `StateCompact` and `Reason` (`TO`/`TimeLimit`, `CA`, `OOM`, ...) |
+| `cause` | what those codes say ended the job: `time_limit`, `cancelled`, `out_of_memory`, `node_failure`, `preempted`, `deadline`, `boot_failure`, or null when they say no more than the exit code |
+| `said` | PSI/J's text for the state |
+| `basis` | `queue`, or `absent` (no state) when the scheduler had already forgotten the job |
+
+A scheduler other than Slurm gives PSI/J's own `COMPLETED`, `FAILED` or
+`CANCELED`. The entry usually finalizes the record before the scheduler
+finishes the job (a time limit reaches it only as a `TERM`), so the first
+`jarvis execution get` of a scheduler job that ended with a nonzero code asks
+the queue once more, for up to 20 seconds, and keeps the answer. It never
+queries scheduler accounting.
+
 ### Reconciliation without accounting
 
 The scheduler forgets a job soon after it leaves the queue. A job that ended

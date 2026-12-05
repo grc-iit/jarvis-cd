@@ -79,6 +79,9 @@ class SchedulerExecutionStatus:
     #: what produced the state: ``exit_code_file``, ``queue``,
     #: ``psij_exit_code_file`` or ``absent``
     basis: Optional[str] = None
+    #: the scheduler's own end of the job (``jarvis.scheduler.end.v1``) when
+    #: the queue showed it ended: see :func:`scheduler_end`
+    end: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         """Reject internally inconsistent provider observations."""
@@ -1042,6 +1045,7 @@ def _observation(
     provider_state: Optional[str] = None,
     diagnostic: Optional[str] = None,
     basis: Optional[str] = None,
+    end: Optional[Dict[str, Any]] = None,
 ) -> SchedulerExecutionStatus:
     return SchedulerExecutionStatus(
         state=state,
@@ -1050,13 +1054,131 @@ def _observation(
         provider_state=provider_state,
         diagnostic=diagnostic[:2048] if diagnostic else None,
         basis=basis,
+        end=end,
     )
+
+
+SCHEDULER_END_SCHEMA = "jarvis.scheduler.end.v1"
+
+#: Slurm end states (squeue's compact codes) that are final
+_SLURM_FINAL = frozenset({"BF", "CA", "CD", "DL", "F", "NF", "OOM", "PR", "TO"})
+#: what ended the job, for the Slurm end states that say more than an exit code
+_SLURM_CAUSES = {
+    "TO": "time_limit",
+    "CA": "cancelled",
+    "OOM": "out_of_memory",
+    "NF": "node_failure",
+    "PR": "preempted",
+    "DL": "deadline",
+    "BF": "boot_failure",
+}
+_PSIJ_FINAL = frozenset({"COMPLETED", "FAILED", "CANCELED"})
+
+
+def _slurm_columns(stdout: str, native_id: str) -> Optional[Tuple[str, str]]:
+    """The job's ``StateCompact`` and ``Reason`` from PSI/J's own squeue output."""
+    for line in stdout.splitlines()[1:]:
+        columns = line.split()
+        if len(columns) >= 2 and columns[0] == native_id:
+            return columns[1], " ".join(columns[2:]) or None
+    return None
+
+
+def scheduler_end(
+    provider: str, native_id: str, stdout: str, state: str, said: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """The scheduler's own end of a job, from PSI/J's status output, or None while it runs.
+
+    ``native_state`` and ``native_reason`` are the scheduler's own codes (for
+    Slurm, squeue's ``StateCompact`` and ``Reason``, such as ``TO`` and
+    ``TimeLimit``); ``cause`` names what they say ended the job
+    (``time_limit``, ``cancelled``, ``out_of_memory``, ``node_failure``,
+    ``preempted``, ``deadline``, ``boot_failure``), or None when the end
+    state says no more than the exit code. ``said`` is PSI/J's text for it.
+    A scheduler whose codes JARVIS does not read gives PSI/J's own ``state``
+    (``COMPLETED``, ``FAILED`` or ``CANCELED``), no reason, and ``cancelled``
+    for ``CANCELED``.
+    """
+    name = _SCHEDULER_ALIASES.get(provider, provider)
+    if name == "slurm":
+        columns = _slurm_columns(stdout, native_id)
+        if columns is None or columns[0] not in _SLURM_FINAL:
+            return None
+        native_state, native_reason = columns
+        cause = _SLURM_CAUSES.get(native_state)
+    elif state in _PSIJ_FINAL:
+        native_state, native_reason = state, None
+        cause = "cancelled" if state == "CANCELED" else None
+    else:
+        return None
+    return {
+        "schema_version": SCHEDULER_END_SCHEMA,
+        "provider": name,
+        "native_id": native_id,
+        "native_state": native_state,
+        "native_reason": None if native_reason in (None, "", "None") else native_reason,
+        "cause": cause,
+        "said": said[:2048] if said else None,
+        "basis": "queue",
+    }
+
+
+def observe_scheduler_end(
+    provider: str, native_id: str, *, wait_seconds: float = 20.0
+) -> Optional[Dict[str, Any]]:
+    """Ask the queue how a job that already ended ended (``jarvis.scheduler.end.v1``).
+
+    The entry finalizes the record before the scheduler finishes the job, so
+    the queue may still show it completing; this asks again every two seconds
+    for up to ``wait_seconds``. A job the queue no longer lists gives
+    ``basis: absent`` with no state. Returns None when the queue cannot be
+    read or the job is still completing, so a later read asks again. Never
+    queries scheduler accounting.
+    """
+    try:
+        name = _supported(provider, "query")
+        executor = _executor(name)
+    except Exception:
+        return None
+    if not _is_batch(executor):
+        return None
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        completed, _ = queues.run_query(list(executor.get_status_command([native_id])))
+        if completed is None:
+            return None
+        try:
+            status = executor.parse_status_output(
+                completed.returncode, completed.stdout or ""
+            ).get(native_id)
+        except Exception:
+            return None
+        if status is None:
+            return {
+                "schema_version": SCHEDULER_END_SCHEMA,
+                "provider": name,
+                "native_id": native_id,
+                "native_state": None,
+                "native_reason": None,
+                "cause": None,
+                "said": None,
+                "basis": "absent",
+            }
+        end = scheduler_end(
+            name, native_id, completed.stdout or "", status.state.name, status.message
+        )
+        if end is not None:
+            return end
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(2.0)
 
 
 def _from_psij_state(
     state: str,
     message: Optional[str],
     psij_code: Optional[int],
+    end: Optional[Dict[str, Any]] = None,
 ) -> SchedulerExecutionStatus:
     if state in {"NEW", "QUEUED"}:
         return _observation("submitted", provider_state=state, basis="queue")
@@ -1064,7 +1186,7 @@ def _from_psij_state(
         return _observation("running", provider_state=state, basis="queue")
     if state == "CANCELED":
         return _observation(
-            "canceled", provider_state=state, diagnostic=message, basis="queue"
+            "canceled", provider_state=state, diagnostic=message, basis="queue", end=end
         )
     if state == "FAILED":
         return _observation(
@@ -1073,6 +1195,7 @@ def _from_psij_state(
             provider_state=state,
             diagnostic=message,
             basis="queue",
+            end=end,
         )
     return _observation(
         "missing",
@@ -1111,6 +1234,7 @@ def query_scheduler_execution(
     psij_code = None
     if execution_root is not None:
         psij_code = _read_int(Path(execution_root) / "psij" / name / f"{native_id}.ec")
+    stdout = ""
     try:
         executor = _executor(name)
         if _is_batch(executor):
@@ -1132,6 +1256,7 @@ def query_scheduler_execution(
                         basis="psij_exit_code_file",
                     )
                 return _observation("missing", provider_state=None, basis="absent")
+            stdout = completed.stdout or ""
         else:
             from psij import Job, JobState
 
@@ -1152,7 +1277,8 @@ def query_scheduler_execution(
             diagnostic=f"PSI/J {name} status failed: "
             f"{str(exc)[:1024] or type(exc).__name__}",
         )
-    return _from_psij_state(status.state.name, status.message, psij_code)
+    end = scheduler_end(name, native_id, stdout, status.state.name, status.message)
+    return _from_psij_state(status.state.name, status.message, psij_code, end)
 
 
 def scheduler_control_argv(
