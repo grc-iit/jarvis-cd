@@ -560,7 +560,7 @@ class OpenMpiExec(LocalMpiExec):
 
         if len(self.hostfile):
             if self.hostfile.path is None:
-                params.append(f'--host {",".join(self.hostfile.hosts)}')
+                params.append(f'--host {",".join(self._host_slots())}')
             else:
                 params.append(f'--hostfile {self.hostfile.path}')
 
@@ -591,6 +591,16 @@ class OpenMpiExec(LocalMpiExec):
             params.append(self.original_cmd)
 
         return ' '.join(params)
+
+    def _host_slots(self):
+        """``--host`` entries with their slot counts. Open MPI gives a
+        ``--host`` entry one slot, so a node running several ranks (one
+        node's ``localhost`` included) would refuse the launch; each host
+        gets the ranks per node, else its share of the ranks."""
+        hosts = list(self.hostfile.hosts)
+        per_node = (self.ppn or (self.threads or {}).get('ranks_per_node')
+                    or -(-max(int(self.nprocs or 1), 1) // len(hosts)))
+        return [host if ':' in host else f'{host}:{per_node}' for host in hosts]
 
     def _slurm_agent(self):
         """The srun agent for remote daemons inside a Slurm allocation.
