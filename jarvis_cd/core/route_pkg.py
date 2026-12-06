@@ -47,7 +47,11 @@ class RouteApp(Application):
         Stop the application using the appropriate implementation.
         """
         deploy_mode = self.config.get('deploy_mode', 'default')
-        self._get_delegate(deploy_mode).stop()
+        delegate = self._get_delegate(deploy_mode)
+        delegate.stop()
+        window = getattr(delegate, '_stop_window', None)
+        if window is not None:
+            self._stop_window = window
 
     def status(self):
         """

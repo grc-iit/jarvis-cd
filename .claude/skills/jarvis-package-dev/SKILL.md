@@ -92,6 +92,7 @@ No env mutations, no mkdir, no config file writes. Branch on `deploy_mode` for c
 
 ### `stop(self)` / `kill(self)` / `clean(self)` / `status(self) -> str`
 Implement as needed. `Application.stop` is usually a no-op; `Service.stop` gracefully ends the daemon; `clean` uses `Rm` on outputs.
+When `stop()` only asks the application to end and the application knows how long a clean end takes (its next checkpoint flush, from its own output), call `self.stopping_within(seconds, reason)` from `stop()`. A stop request then waits until that deadline, capped by the job's time limit, instead of signalling after `stop_wait`. Derive the seconds from the application's own facts; say nothing when it has none.
 
 ### `_get_stat(self, stat_dict)` (optional)
 Populate pipeline-test stats. Always prefix keys with `self.pkg_id`:

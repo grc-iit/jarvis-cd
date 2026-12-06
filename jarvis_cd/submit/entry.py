@@ -144,12 +144,21 @@ class Entry:
             stamp = None
         return str(stamp or "at an unknown time")
 
+    def _stop_window(self) -> Optional[dict]:
+        """The latest end the stopped packages declared (``Pkg.stopping_within``), if any."""
+        if not self.arguments.snapshot_dir:
+            return None
+        from jarvis_cd.core.stop_window import read_stop_windows, stop_window_summary
+
+        return stop_window_summary(read_stop_windows(Path(self.arguments.snapshot_dir)))
+
     def _record_termination(self, phase: str, signal_name: Optional[str] = None,
                             stop_return_code: Optional[int] = None,
                             child_reaped: Optional[bool] = None,
                             child_ended: Optional[str] = None,
                             child_return_code: Optional[int] = None,
-                            stop_wait: Optional[int] = None) -> Optional[str]:
+                            stop_wait: Optional[int] = None,
+                            stop_window: Optional[dict] = None) -> Optional[str]:
         if self.root is None:
             return None
         from jarvis_cd.core.execution import record_scheduler_termination
@@ -159,7 +168,7 @@ class Entry:
                 self.root, self.root.name, phase=phase, signal_name=signal_name,
                 stop_return_code=stop_return_code, child_reaped=child_reaped,
                 child_ended=child_ended, child_return_code=child_return_code,
-                stop_wait=stop_wait)
+                stop_wait=stop_wait, stop_window=stop_window)
         except Exception as exc:
             print(f"JARVIS: could not record termination: {exc}", file=sys.stderr)
             return None
@@ -224,7 +233,10 @@ class Entry:
 
         For a stop request on a run, ``ppl stop`` calls each package's
         ``stop()``, and when it succeeds the child gets ``stop_wait`` seconds
-        to exit on its own before it is signalled. Otherwise (a failed or
+        to exit on its own before it is signalled, or longer when a package
+        said its application ends later (``Pkg.stopping_within``; recorded
+        as ``termination.stop_window``, and still bounded by the job's time
+        limit). Otherwise (a failed or
         timed-out ``ppl stop``, a cancel, a scheduler TERM) the child and its
         descendants are TERMed at once. A TERMed child gets ``stop_grace``
         seconds before KILL. ``termination.child_ended`` records which
@@ -250,6 +262,13 @@ class Entry:
             print(f"JARVIS: ppl stop END rc={stop_rc}", flush=True)
             if stop_rc == 0:
                 wait_seconds: int = self.arguments.stop_wait
+                window = self._stop_window()
+                if window is not None:
+                    left = int(window["until_epoch"] - time.time() + 0.999)
+                    print(f"JARVIS: the application is stopping; it said it ends by "
+                          f"{window['until']}", flush=True)
+                    self._record_termination(phase="stopping", stop_window=window)
+                    wait_seconds = max(wait_seconds, min(left, 86400))
                 stop_wait = wait_seconds
                 print(f"JARVIS: waiting up to {wait_seconds}s for the pipeline child "
                       "to exit on its own", flush=True)

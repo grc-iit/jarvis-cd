@@ -833,7 +833,10 @@ class MyService(Service):
         pass
     
     def stop(self):
-        # Stop the service
+        # Ask the service to end. When it ends asynchronously and knows how
+        # long a clean end takes (its next checkpoint flush, say), tell
+        # JARVIS so a stop request waits for it instead of signalling early:
+        # self.stopping_within(seconds, "next checkpoint flush")
         pass
     
     def status(self) -> str:

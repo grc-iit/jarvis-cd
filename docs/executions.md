@@ -149,7 +149,20 @@ These commands record their work in the execution's `metadata`:
   pipeline ended without a signal from JARVIS, a clean stop; `after_term` or
   `after_kill` when it had to be signalled), `child_return_code`, and
   `stop_wait` (seconds allowed for the pipeline to end on its own after a
-  successful `ppl stop`; absent when no such wait happened).
+  successful `ppl stop`; absent when no such wait happened). When a package's
+  `stop()` declared how long its application needs
+  (`Pkg.stopping_within`), `stop_window` holds `{until, until_epoch,
+  packages}` (each package's `within_s`, `until`, `declared_at` and
+  `reason`), written before the wait as phase `stopping`. A cancel that
+  arrives while a stop is under way keeps `reason: stop_request` and sets
+  `cancelled_during_stop: true`.
+- `stopped` (`jarvis.execution.stopped.v1`): written at finalization for any
+  stop request. It holds `requested_at`, `stop_window`, `ended`
+  (`on_its_own`, `after_term`, `after_kill` or `cancelled`), `progress`
+  (each package's last counted progress: `current`, `total`, `unit`, `at`),
+  `checkpoint` (`reported: false` when no package reports checkpoint
+  artifacts; otherwise `after_request` and the `last` one), and `sentence`,
+  which says all of that in words.
 - `scheduler_job`: when the allocation really started, written once by the
   run (or install job) inside it, at the point every component is written
   `waiting` with hosts: `{provider, job_id, started_at, source}`.

@@ -1469,8 +1469,27 @@ class Pkg:
         Stop the package.
         Called during pipeline stop operations.
         Override this method in package implementations.
+
+        When the application ends on its own after this asks it to (a file it
+        polls, a signal it handles at its next step), call
+        :meth:`stopping_within` here with how long a clean end takes, taken
+        from the application's own facts (its flush or checkpoint cadence).
         """
         pass
+
+    def stopping_within(self, seconds: float, reason: str = "") -> None:
+        """Say, from ``stop()``, that the application is stopping and ends within ``seconds``.
+
+        JARVIS waits until then before it signals the pipeline (the job's own
+        time limit still ends it) and records the deadline as
+        ``termination.stop_window``, so a caller can wait for the application
+        instead of cutting it at a fixed grace. ``reason`` says where the
+        time comes from, in the application's terms. A package that never
+        calls this keeps ``scheduler.stop_wait``.
+        """
+        from jarvis_cd.core.stop_window import declared_window
+
+        self._stop_window = declared_window(seconds, reason)
 
     def kill(self):
         """

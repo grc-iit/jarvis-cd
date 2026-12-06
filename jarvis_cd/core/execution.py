@@ -2352,6 +2352,136 @@ def _control_requested(value: Any) -> bool:
     return isinstance(value, Mapping) and value.get("status") != "failed"
 
 
+STOPPED_SCHEMA = "jarvis.execution.stopped.v1"
+
+
+def _epoch(stamp: Any) -> Optional[float]:
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _stamp(epoch: Optional[float]) -> Optional[str]:
+    if epoch is None:
+        return None
+    moment = datetime.fromtimestamp(epoch, timezone.utc).replace(microsecond=0)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _number(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+def _stop_progress(store: "ExecutionStore", execution_id: str) -> list[dict[str, Any]]:
+    """How far each package got: its last progress event that counted something."""
+    reached: list[dict[str, Any]] = []
+    try:
+        record = store.get(execution_id)
+        files = record.metadata.get("progress_files") or {}
+        root = store.executions_dir / execution_id / "progress"
+        for package_id, entry in sorted(files.items()):
+            events = ProgressStore(root / str(entry["filename"])).read_all()
+            counted = [event for event in events if event.current is not None]
+            if not counted:
+                continue
+            last = counted[-1]
+            reached.append({
+                "package_id": package_id,
+                "current": last.current,
+                "total": last.total,
+                "unit": last.unit,
+                "at": _stamp(last.observed_at_epoch),
+            })
+    except Exception:
+        pass
+    return reached
+
+
+def _stop_checkpoints(store: "ExecutionStore", execution_id: str,
+                      requested: Optional[float]) -> dict[str, Any]:
+    """What the packages reported as checkpoints, and whether one came after the stop."""
+    try:
+        artifacts = store.artifacts(execution_id).artifacts
+    except Exception:
+        return {"reported": None}
+    checkpoints = sorted(
+        (a for a in artifacts if a.role.value == "checkpoint"
+         and a.state.value in ("available", "finalized")),
+        key=lambda a: a.observed_at_epoch)
+    if not checkpoints:
+        return {"reported": False}
+    last = checkpoints[-1]
+    return {
+        "reported": True,
+        "after_request": bool(requested is not None and last.observed_at_epoch >= requested),
+        "last": {
+            "package_id": last.package_id,
+            "logical_name": last.logical_name,
+            "location": last.location.value if last.location is not None else None,
+            "at": _stamp(last.observed_at_epoch),
+        },
+    }
+
+
+def stop_summary(store: "ExecutionStore", execution_id: str,
+                 metadata: Mapping[str, Any], *, canceled: bool) -> dict[str, Any]:
+    """``metadata.stopped``: a stop someone asked for, how far the application got, and
+    whether it wrote a checkpoint after the request, in one ``sentence``."""
+    stop = cast(Mapping[str, Any], metadata.get("stop_request") or {})
+    termination = cast(Mapping[str, Any], metadata.get("termination") or {})
+    requested = _epoch(stop.get("requested_at"))
+    window = termination.get("stop_window")
+    reached = _stop_progress(store, execution_id)
+    checkpoint = _stop_checkpoints(store, execution_id, requested)
+    parts = [f"Stopped on request (asked at {stop.get('requested_at') or 'an unknown time'})."]
+    if isinstance(window, Mapping):
+        named = []
+        for package_id, declared in sorted((window.get("packages") or {}).items()):
+            why = f" ({declared.get('reason')})" if declared.get("reason") else ""
+            named.append(f"{package_id} by {declared.get('until')}{why}")
+        parts.append("The application said it would end " + "; ".join(named) + ".")
+    ended = termination.get("child_ended")
+    if termination.get("cancelled_during_stop") or (canceled and ended != "on_its_own"):
+        parts.append("It was cancelled before it ended on its own.")
+    elif ended == "on_its_own":
+        at = termination.get("stopped_at")
+        parts.append("It ended on its own" + (f" by {at}." if at else "."))
+    elif ended in ("after_term", "after_kill"):
+        parts.append("It did not end in time; JARVIS "
+                     + ("signalled it." if ended == "after_term" else "killed it."))
+    for got in reached:
+        line = f"{got['package_id']} reached {_number(got['current'])}"
+        if got.get("total") is not None:
+            line += f" of {_number(got['total'])}"
+        if got.get("unit"):
+            line += f" {got['unit']}"
+        parts.append(line + ".")
+    if checkpoint.get("reported") is False:
+        parts.append("No package reports checkpoints, so JARVIS cannot say whether "
+                     "a final one was written.")
+    elif checkpoint.get("reported"):
+        last = checkpoint["last"]
+        where = last.get("location") or last.get("logical_name")
+        if checkpoint.get("after_request"):
+            parts.append(f"It wrote a checkpoint after the request: {where} at {last['at']}.")
+        else:
+            parts.append(f"It wrote no checkpoint after the request; the last is {where} "
+                         f"at {last['at']}.")
+    return {
+        "schema_version": STOPPED_SCHEMA,
+        "requested_at": stop.get("requested_at"),
+        "stop_window": dict(window) if isinstance(window, Mapping) else None,
+        "ended": ("cancelled" if termination.get("cancelled_during_stop")
+                  or (canceled and ended != "on_its_own") else ended),
+        "progress": reached,
+        "checkpoint": checkpoint,
+        "sentence": " ".join(parts),
+    }
+
+
 def finalize_execution(
     execution_root: Path,
     execution_id: str,
@@ -2376,15 +2506,26 @@ def finalize_execution(
     except Exception:
         pass
     store = ExecutionStore(root.parent, current.pipeline_id)
-    if _control_requested(current.metadata.get("cancel_request")):
+    stop_requested = _control_requested(current.metadata.get("stop_request"))
+    canceled = _control_requested(current.metadata.get("cancel_request"))
+    stopped: Optional[dict[str, Any]] = None
+    if stop_requested:
+        try:
+            stopped = stop_summary(store, validated_id, current.metadata, canceled=canceled)
+        except Exception:
+            stopped = None
+    stopped_metadata = {"stopped": stopped} if stopped else None
+    said = f": {stopped['sentence']}" if stopped else ""
+    if canceled:
         return store.update(
             validated_id,
             state="canceled",
             terminal=True,
             return_code=return_code,
-            error="canceled by jarvis execution cancel",
+            error=("stopped on request, then canceled by jarvis execution cancel" + said
+                   if stopped else "canceled by jarvis execution cancel"),
+            metadata=stopped_metadata,
         )
-    stop_requested = _control_requested(current.metadata.get("stop_request"))
     if return_code == 0:
         return store.update(
             validated_id,
@@ -2392,6 +2533,7 @@ def finalize_execution(
             terminal=True,
             return_code=0,
             error=None,
+            metadata=stopped_metadata,
         )
     if stop_requested:
         return store.update(
@@ -2403,6 +2545,7 @@ def finalize_execution(
                 "jarvis execution stop could not stop the pipeline cleanly; "
                 f"scheduler script exited with status {return_code}"
             ),
+            metadata=stopped_metadata,
         )
     return store.update(
         validated_id,
@@ -2427,20 +2570,24 @@ def record_scheduler_termination(
     child_ended: Optional[str] = None,
     child_return_code: Optional[int] = None,
     stop_wait: Optional[int] = None,
+    stop_window: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Record a batch-shell TERM in the execution record and return its reason.
 
     The reason is ``cancel_request`` or ``stop_request`` when ``jarvis
     execution cancel`` or ``jarvis execution stop`` wrote its request before
     signalling, and ``scheduler`` otherwise (time limit, preemption, a manual
-    ``scancel``). The job entry (``jarvis_cd.submit.entry``) only runs
+    ``scancel``). A cancel that arrives while a stop is under way keeps the
+    reason ``stop_request`` and is recorded as ``cancelled_during_stop``. The
+    job entry (``jarvis_cd.submit.entry``) only runs
     ``jarvis ppl stop`` for a stop request; after a successful one it waits up
-    to ``stop_wait`` seconds for the pipeline child to exit on its own.
-    ``child_ended`` says how the child ended: ``on_its_own`` (no signal from
-    JARVIS, a clean stop), ``after_term`` or ``after_kill``.
+    to ``stop_wait`` seconds for the pipeline child to exit on its own, or
+    until ``stop_window.until`` when a package declared one (phase
+    ``stopping``). ``child_ended`` says how the child ended: ``on_its_own`` (no
+    signal from JARVIS, a clean stop), ``after_term`` or ``after_kill``.
     """
-    if phase not in {"received", "stopped"}:
-        raise ValueError("termination phase must be 'received' or 'stopped'")
+    if phase not in {"received", "stopping", "stopped"}:
+        raise ValueError("termination phase must be 'received', 'stopping' or 'stopped'")
     if child_ended is not None and child_ended not in _CHILD_ENDED:
         raise ValueError(
             "termination child_ended must be one of " + ", ".join(sorted(_CHILD_ENDED))
@@ -2462,10 +2609,16 @@ def record_scheduler_termination(
     termination: dict[str, Any] = (
         dict(previous) if isinstance(previous, Mapping) else {}
     )
+    if reason == "cancel_request" and termination.get("reason") == "stop_request":
+        reason = "stop_request"
+        termination["cancelled_during_stop"] = True
     termination["reason"] = reason
     if phase == "received":
         termination["signal"] = signal_name or "TERM"
         termination["received_at"] = _utc_now()
+    elif phase == "stopping":
+        if stop_window is not None:
+            termination["stop_window"] = json.loads(json.dumps(stop_window, default=str))
     else:
         termination["stopped_at"] = _utc_now()
         if stop_return_code is not None:

@@ -139,7 +139,7 @@ pkgs:
 | `hostfile` | (used by Jarvis) | Direct scheduler use defaults to `${SHARED_DIR}/hostfile.txt`; `Pipeline.submit` isolates it per execution |
 | `suffix` | (used by Jarvis) | Appended to every allocated hostname, e.g. `-40g` to target a 40GbE NIC |
 | `stop_timeout` | (used by Jarvis) | Seconds `jarvis ppl stop` may take after `jarvis execution stop` (default 60, 1..86400) |
-| `stop_wait` | (used by Jarvis) | Seconds the pipeline child gets to exit on its own after a successful `ppl stop`, before it is signalled (default 120, 0..86400; `0` signals at once). A package's `stop()` often only asks its application to end (a file it polls, a signal it handles at its next step) |
+| `stop_wait` | (used by Jarvis) | Seconds the pipeline child gets to exit on its own after a successful `ppl stop`, before it is signalled (default 120, 0..86400; `0` signals at once). A package's `stop()` often only asks its application to end (a file it polls, a signal it handles at its next step). A package that calls `stopping_within()` from `stop()` extends the wait to the deadline it declared |
 | `stop_grace` | (used by Jarvis) | Seconds the pipeline child gets after TERM before KILL (default 20, 0..3600, below Slurm's usual 30 s KillWait) |
 
 A Slurm job that requests ranks also gets `slurm.ntasks-per-core: 1` (see
@@ -568,6 +568,12 @@ which schedulers send one), the entry does this, in order:
    write its results, and the child then tears the pipeline down. Signalling
    the child right after `ppl stop` would cut that short. The job's walltime
    still bounds the wait. A scheduler TERM arriving during the wait ends it.
+   A package whose `stop()` called `self.stopping_within(seconds, reason)`
+   (its application knows how long a clean end takes, such as its next
+   checkpoint flush) extends the wait to the latest such deadline: the entry
+   records it as `termination.stop_window` (phase `stopping`) before waiting,
+   so a caller watching the record knows the application is still ending and
+   by when. The job's walltime still ends it.
 4. If the child is still running (always, after a failed or timed-out
    `ppl stop`, a cancel or a scheduler TERM), TERMs the pipeline child and its
    descendants, waits up to `stop_grace`, KILLs whatever is left, and reaps
@@ -581,6 +587,12 @@ which schedulers send one), the entry does this, in order:
 6. Finalizes the record and writes `exit_code`. A live `cancel_request`
    commits `canceled`, a clean stop commits `completed`, and a failed stop
    commits `failed` with a "could not stop the pipeline cleanly" error.
+   Any stop request also writes `metadata.stopped`: how far each package's
+   progress reached, whether a checkpoint artifact was reported after the
+   request, how the application ended, and one `sentence` saying so. A stop
+   is never worded as a startup failure: a package whose `start()` raises
+   after a stop request ends the run as "stopped on request", and its
+   component is `cancelled`, not `failed`.
 
 The same commands work for every PSI/J scheduler. `jarvis sched info` reads
 Slurm, PBS, LSF and Flux queues and per-job limits, read-only; see

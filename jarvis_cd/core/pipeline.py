@@ -68,6 +68,10 @@ _MAX_EXPLICIT_EXECUTION_CLEANUP = 1024
 _SCHEDULER_MISSING_GRACE_SECONDS = 60.0
 
 
+class StoppedOnRequest(RuntimeError):
+    """The pipeline ended because someone asked it to stop, not because a step failed."""
+
+
 def _class_declares_stop(pkg_class: type, deploy_mode: str = "default") -> bool:
     """Whether a package class has a ``stop()`` of its own.
 
@@ -3747,15 +3751,19 @@ class Pipeline:
                     logger.success(f"[{pkg_def['pkg_type']}] [START] END")
 
                 except Exception as e:
-                    logger.error(f"Error starting package {pkg_def['pkg_id']}: {e}")
                     if self._stop_was_requested():
+                        logger.info(f"Package {pkg_def['pkg_id']} ended after the stop "
+                                    f"request: {e}")
                         self._component_state(pkg_def, "cancelled",
                                               reason=f"stopped by request: {e}")
                         self._application_outcome["state"] = "cancelled"
-                    else:
-                        self._component_state(pkg_def, "failed", reason=str(e))
-                        self._application_outcome["state"] = "failed"
-                        self._application_outcome["failed_package"] = str(pkg_def["pkg_id"])
+                        raise StoppedOnRequest(
+                            f"Pipeline stopped on request at package "
+                            f"'{pkg_def['pkg_id']}': {e}") from e
+                    logger.error(f"Error starting package {pkg_def['pkg_id']}: {e}")
+                    self._component_state(pkg_def, "failed", reason=str(e))
+                    self._application_outcome["state"] = "failed"
+                    self._application_outcome["failed_package"] = str(pkg_def["pkg_id"])
                     raise RuntimeError(
                         f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {e}"
                     ) from e
@@ -4187,6 +4195,11 @@ class Pipeline:
                 self._record_service_outcome(handle, "returned", steps_ended)
         for handle in background:
             if handle["error"] is not None:
+                if self._stop_was_requested():
+                    raise StoppedOnRequest(
+                        f"Pipeline stopped on request at background package "
+                        f"'{handle['pkg_id']}': {handle['error']}"
+                    ) from handle["error"]
                 raise RuntimeError(
                     f"Background package '{handle['pkg_id']}' failed: {handle['error']}"
                 ) from handle["error"]
@@ -4645,7 +4658,11 @@ class Pipeline:
                     # Print END message
                     logger.success(f"[{pkg_def['pkg_type']}] [STOP] END")
                     self._record_stopped_by_request(package_id)
-                    self._component_stopped(pkg_def, "done", "stopped")
+                    window = getattr(pkg_instance, "_stop_window", None)
+                    if isinstance(window, dict):
+                        self._record_stop_window(pkg_def, window)
+                    else:
+                        self._component_stopped(pkg_def, "done", "stopped")
 
                 except Exception as e:
                     logger.error(f"Error stopping package {pkg_def['pkg_id']}: {e}")
@@ -4653,6 +4670,27 @@ class Pipeline:
                     failures.append(e)
             if failures:
                 raise ExceptionGroup("pipeline package stop failed", failures)
+
+    def _record_stop_window(self, pkg_def: Dict[str, Any], window: Dict[str, Any]) -> None:
+        """A package said its application is stopping and ends by ``window['until']``.
+
+        Its component stays ``running`` with that deadline as the reason, and
+        the window goes to ``<runtime>/stop-windows.json`` for the job entry.
+        """
+        from jarvis_cd.core.stop_window import write_stop_window
+        from jarvis_cd.util.logger import logger
+
+        reason = f"stopping on request; ends by {window['until']}"
+        if window.get("reason"):
+            reason += f": {window['reason']}"
+        logger.info(f"[{pkg_def['pkg_type']}] [STOP] {reason}")
+        self._component_state(pkg_def, "running", reason=reason)
+        marker = self._stopped_marker_path()
+        try:
+            write_stop_window(marker.parent if marker is not None else None,
+                              self.name, str(pkg_def["pkg_id"]), window)
+        except OSError as error:
+            logger.warning(f"stop window not recorded for {pkg_def['pkg_id']}: {error}")
 
     @staticmethod
     def _stopped_marker_path():
@@ -4920,7 +4958,11 @@ class Pipeline:
                 error=None,
             ).handle
         except BaseException as error:
-            logger.error(f"Error during pipeline run: {error}")
+            stopped = isinstance(error, StoppedOnRequest)
+            if stopped:
+                logger.info(f"Pipeline run ended after a stop request: {error}")
+            else:
+                logger.error(f"Error during pipeline run: {error}")
             logger.info("Attempting to stop packages...")
             try:
                 self.stop()
@@ -4931,13 +4973,17 @@ class Pipeline:
             self._publish_outcomes(store, resolved_execution_id)
             self._write_execution_provenance(store, resolved_execution_id)
             self._record_site_facts(store, resolved_execution_id)
+            if stopped and record.mode == "scheduler":
+                # The job entry finalizes a stop: it knows whether the stop was
+                # clean, when the application ended and what it wrote.
+                raise
             failure_metadata = self._launch_failure_issues(
                 store.executions_dir / resolved_execution_id, error
             )
             try:
                 store.update(
                     resolved_execution_id,
-                    state="failed",
+                    state="canceled" if stopped else "failed",
                     terminal=True,
                     return_code=1,
                     error=_bounded_execution_error(error),
@@ -6858,6 +6904,12 @@ class Pipeline:
                 self._started_instances.append(pkg_instance)
                 logger.success(f"[{pkg_def['pkg_type']}] [START] END")
             except Exception as e:
+                if self._stop_was_requested():
+                    logger.info(f"Package {pkg_def['pkg_id']} ended after the stop "
+                                f"request: {e}")
+                    raise StoppedOnRequest(
+                        f"Pipeline stopped on request at package '{pkg_def['pkg_id']}': {e}"
+                    ) from e
                 logger.error(f"Error starting package {pkg_def['pkg_id']}: {e}")
                 raise RuntimeError(
                     f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {e}"
