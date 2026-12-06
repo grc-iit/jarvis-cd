@@ -161,6 +161,10 @@ def probe_ucx() -> Dict[str, Any]:
     path = os.environ.get(UCX_INFO_ENVIRONMENT) or shutil.which("ucx_info")
     if not path:
         return {"ucx_info": None, "status": "ucx_info_missing"}
+    if not os.path.exists(path):
+        # The collector forwards its own ucx_info path; this node lacks it.
+        return {"ucx_info": path, "status": "ucx_info_missing",
+                "error": f"{path} is not on this node"}
     result: Dict[str, Any] = {"ucx_info": path}
     try:
         version = _stall.run([path, "-v"], what="ucx_info -v").stdout

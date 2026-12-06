@@ -430,7 +430,7 @@ While a job is pending, `execution get|status +json` carries
 | `reason` | Slurm's pending reason (e.g. `Resources`, `Priority`, `QOSMaxJobsPerUserLimit`) |
 | `reason_kind` | `resources`, `limit`, `job_hold` or `other` |
 | `estimated_start`, `starts_in_s` | the scheduler's start estimate, when it has one |
-| `partitions[]` | every other partition that is `up`: `partition`, `default`, `available`, `idle_nodes`, `allocated_nodes`, `other_nodes`, `total_nodes`, `max_time`, `max_time_s`, `cpus_per_node`, `memory_mb_per_node`, `gres`, and `fits` (enough idle nodes now and a long enough time limit), sorted with fitting partitions first |
+| `partitions[]` | every other partition that is `up`: `partition`, `default`, `available`, `idle_nodes`, `allocated_nodes`, `other_nodes`, `total_nodes`, `max_time`, `max_time_s`, `cpus_per_node`, `memory_mb_per_node`, `gres`, `startable_nodes` and `startable_node_list` (idle nodes the job can start on now), `planned_nodes` (nodes Slurm holds for other pending jobs, which `idle_nodes` still counts), `excluded_nodes` (idle nodes the job's own `ExcNodeList` rules out), and `fits` (enough startable nodes now and a long enough time limit), sorted with fitting partitions first. The node lists are `null` when `sinfo -N` could not be read; `fits` then uses `idle_nodes` |
 | `move_supported` | whether `execution move` works for this provider |
 
 When the job leaves the queue, the block stays with `state: left_queue`.

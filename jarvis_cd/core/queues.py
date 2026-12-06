@@ -251,26 +251,69 @@ _JOB_HOLD_REASONS = ("dependency", "begintime", "jobheld", "held", "jobarraytask
 _LIMIT_REASONS = ("assoc", "qos", "partitiontimelimit", "partitionnodelimit")
 
 
+def slurm_hostnames(text: str) -> List[str]:
+    """Expand a Slurm host list (``a-[01-03,07],b-2``); empty for ``(null)``."""
+    from jarvis_cd.util.hostfile import Hostfile
+
+    text = text.strip()
+    if text in ("", "(null)", "N/A"):
+        return []
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        depth += char == "["
+        depth -= char == "]"
+        if char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    expander = Hostfile(hosts=[], find_ips=False)
+    return [host for part in parts if part.strip()
+            for host in expander._expand_host_pattern(part.strip())]
+
+
+def _partition_node_states() -> Optional[Dict[str, Dict[str, str]]]:
+    """``{partition: {node: compact state}}`` from ``sinfo -N``; ``None`` if unread.
+
+    ``%F`` counts a node the scheduler has planned for another pending job
+    (``plnd``) as idle, so room for a job is read per node.
+    """
+    listing, _diagnostic = run_query(
+        ["sinfo", "--noheader", "--Node", "--format=%N|%P|%t"]
+    )
+    if listing is None or listing.returncode != 0:
+        return None
+    states: Dict[str, Dict[str, str]] = {}
+    for raw_line in listing.stdout.splitlines():
+        fields = [field.strip() for field in raw_line.split("|")]
+        if len(fields) == 3 and fields[0] and fields[1]:
+            states.setdefault(fields[1].rstrip("*"), {})[fields[0]] = fields[2].lower()
+    return states
+
+
 def queue_facts(provider: str, native_id: str) -> Optional[Dict[str, Any]]:
     """Queue facts (``jarvis.scheduler.queue.v1``) for one pending job.
 
     The job's partition, pending reason, the scheduler's estimated start, and
     every other available partition with its idle nodes and whether the job
-    ``fits`` there. ``None`` when the job is not pending or the scheduler has
-    no such query.
+    ``fits`` there. ``fits`` counts only ``startable_node_list``: idle nodes
+    the job could start on now, leaving out nodes planned for other pending
+    jobs (``planned_nodes``) and the job's own excluded nodes
+    (``excluded_nodes``). ``None`` when the job is not pending or the
+    scheduler has no such query.
     """
     if provider != "slurm" or _SLURM_NATIVE_ID.fullmatch(native_id) is None:
         return None
     job, _diagnostic = run_query([
         "squeue", "--noheader", "--states=PENDING", "--jobs", native_id,
-        "--format=%i|%P|%r|%S|%D|%l",
+        "--format=%i|%P|%r|%S|%D|%l|%x",
     ])
     if job is None or job.returncode != 0:
         return None
-    row = _matching_line(job.stdout, native_id, 6)
+    row = _matching_line(job.stdout, native_id, 7)
     if row is None:
         return None
-    _job_id, partition, reason, start_text, nodes_text, limit_text = row
+    _job_id, partition, reason, start_text, nodes_text, limit_text, excluded_text = row
+    excluded = set(slurm_hostnames(excluded_text))
     nodes = int(nodes_text) if nodes_text.isdigit() else None
     limit_s = parse_slurm_duration(limit_text)
     estimated_start: Optional[str] = None
@@ -294,12 +337,30 @@ def queue_facts(provider: str, native_id: str) -> Optional[Dict[str, Any]]:
     current = {item for item in partition.split(",") if item}
     partitions = [entry for entry in partition_facts(provider)
                   if entry["partition"] not in current and entry["available"] == "up"]
+    node_states = _partition_node_states()
+    rooms: Dict[str, int] = {}
     for entry in partitions:
+        states = (node_states or {}).get(entry["partition"])
+        if states is None:
+            entry.update(startable_nodes=None, startable_node_list=None,
+                         planned_nodes=None, excluded_nodes=None)
+        else:
+            idle = sorted(node for node, state in states.items() if state == "idle")
+            entry["startable_node_list"] = [node for node in idle if node not in excluded]
+            entry["startable_nodes"] = len(entry["startable_node_list"])
+            entry["planned_nodes"] = sorted(
+                node for node, state in states.items()
+                if state.rstrip("*~#!%$@^-") in ("plnd", "planned"))
+            entry["excluded_nodes"] = [node for node in idle if node in excluded]
+        room = entry["startable_nodes"]
+        if room is None:
+            room = entry["idle_nodes"]
         time_ok = entry["max_time_s"] is None or (
             limit_s is not None and entry["max_time_s"] >= limit_s
         )
-        entry["fits"] = bool(nodes is not None and entry["idle_nodes"] >= nodes and time_ok)
-    partitions.sort(key=lambda entry: (not entry["fits"], -entry["idle_nodes"]))
+        entry["fits"] = bool(nodes is not None and room >= nodes and time_ok)
+        rooms[entry["partition"]] = room
+    partitions.sort(key=lambda entry: (not entry["fits"], -rooms[entry["partition"]]))
     return {
         "schema_version": "jarvis.scheduler.queue.v1",
         "provider": provider,
