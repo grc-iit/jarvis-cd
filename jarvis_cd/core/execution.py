@@ -2440,9 +2440,9 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
     if isinstance(window, Mapping):
         named = []
         for package_id, declared in sorted((window.get("packages") or {}).items()):
-            why = f" ({declared.get('reason')})" if declared.get("reason") else ""
-            named.append(f"{package_id} by {declared.get('until')}{why}")
-        parts.append("The application said it would end " + "; ".join(named) + ".")
+            why = f": {declared.get('reason')}" if declared.get("reason") else ""
+            named.append(f"{declared.get('until')} ({package_id}{why})")
+        parts.append("It said it would end by " + "; ".join(named) + ".")
     ended = termination.get("child_ended")
     if termination.get("cancelled_during_stop") or (canceled and ended != "on_its_own"):
         parts.append("It was cancelled before it ended on its own.")
