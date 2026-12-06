@@ -651,3 +651,26 @@ def test_sched_info_failed_queue_read_raises_the_raw_error(provider):
     assert document["partitions"] == []
     failed = [issue for issue in document["issues"] if issue["kind"] == "scheduler_query_failed"]
     assert failed and "not found" in failed[0]["message"]
+
+
+def test_queue_facts_counts_startable_nodes_when_the_job_excludes_none():
+    # reconstructed: Slurm 21.08 squeue/sinfo lines from a held job on a
+    # two-partition site; %x is empty because the job excludes no node.
+    outputs = {
+        "squeue": "30573||compute|BeginTime|2026-12-06T12:13:58|2|5:00\n",
+        "sinfo": "n1|debug|idle\nn2|debug|plnd\nn3|debug|idle\nn4|debug|alloc\n",
+    }
+
+    def run(argv, **_kwargs):
+        return SimpleNamespace(returncode=0, stdout=outputs[argv[0]], stderr=""), None
+
+    debug = {"partition": "debug", "available": "up", "idle_nodes": 3, "max_time_s": 3600}
+    with patch.object(queue_limits, "run_query", side_effect=run), \
+            patch.object(queue_limits, "partition_facts", return_value=[debug]):
+        facts = queue_limits.queue_facts("slurm", "30573")
+    assert facts is not None and facts["reason_kind"] == "job_hold"
+    assert facts["partition"] == "compute" and facts["nodes"] == 2
+    entry = facts["partitions"][0]
+    assert entry["startable_node_list"] == ["n1", "n3"]
+    assert entry["planned_nodes"] == ["n2"] and entry["excluded_nodes"] == []
+    assert entry["fits"] is True

@@ -303,16 +303,18 @@ def queue_facts(provider: str, native_id: str) -> Optional[Dict[str, Any]]:
     """
     if provider != "slurm" or _SLURM_NATIVE_ID.fullmatch(native_id) is None:
         return None
+    # %x (excluded nodes) is often empty, so it is not the last field, which
+    # _matching_line's strip("|") would drop.
     job, _diagnostic = run_query([
         "squeue", "--noheader", "--states=PENDING", "--jobs", native_id,
-        "--format=%i|%P|%r|%S|%D|%l|%x",
+        "--format=%i|%x|%P|%r|%S|%D|%l",
     ])
     if job is None or job.returncode != 0:
         return None
     row = _matching_line(job.stdout, native_id, 7)
     if row is None:
         return None
-    _job_id, partition, reason, start_text, nodes_text, limit_text, excluded_text = row
+    _job_id, excluded_text, partition, reason, start_text, nodes_text, limit_text = row
     excluded = set(slurm_hostnames(excluded_text))
     nodes = int(nodes_text) if nodes_text.isdigit() else None
     limit_s = parse_slurm_duration(limit_text)
