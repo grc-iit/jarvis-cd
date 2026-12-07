@@ -15,6 +15,10 @@ class _Scp(LocalExec):
     """
     Internal SCP class for copying files using rsync.
     """
+
+    def _slot_name(self) -> str:
+        # ScpExec merges each copy's slot by its key and reads it as ``localhost``.
+        return "localhost"
     
     def __init__(self, src_path: str, dst_path: str, exec_info: ScpExecInfo):
         """

@@ -348,6 +348,9 @@ def build_submit_plan(
             "differ. Plan and submit from the same working directory: the sealed "
             "input records it"),
     }
+    if getattr(sched, "exclude_nodes", None):
+        # the run asked for these; JARVIS never leaves a node out on its own
+        document["exclude_nodes"] = list(sched.exclude_nodes)
     if rendered.get("install_job_shape"):
         document["install_job"] = rendered["install_job_shape"]
     if action == "run" and sched.NAME == "slurm":

@@ -3,6 +3,7 @@ Core execution classes for Jarvis shell execution.
 """
 
 import subprocess
+import socket
 import threading
 import time
 import os
@@ -309,6 +310,54 @@ class CoreExec(ABC):
             self.kill(hostname)
 
 
+class LocalSlot(dict):
+    """A local exec's per-host map, keyed by where its command really ran.
+
+    A local command has one slot. Its key names the host it ran on, or, for an
+    MPI launch, the launcher on that host (``mpiexec on node-1``): the launcher's
+    one exit status covers every rank, so it is no claim about any one node. The
+    name ``localhost`` still reads and writes that slot, so callers that index it
+    keep working.
+    """
+
+    def __init__(self, key: str, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.key = key
+
+    def _slot(self, key):
+        # pickle and deepcopy restore the items before ``key``
+        return getattr(self, "key", key) if key == "localhost" else key
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._slot(key))
+
+    def __setitem__(self, key, value):
+        super().__setitem__(self._slot(key), value)
+
+    def __delitem__(self, key):
+        super().__delitem__(self._slot(key))
+
+    def __contains__(self, key):
+        return super().__contains__(self._slot(key))
+
+    def get(self, key, default=None):
+        return super().get(self._slot(key), default)
+
+    def pop(self, key, *default):
+        return super().pop(self._slot(key), *default)
+
+    def setdefault(self, key, default=None):
+        return super().setdefault(self._slot(key), default)
+
+    def copy(self):
+        return LocalSlot(self.key, self)
+
+
+def this_host() -> str:
+    """The name of the host this process runs on."""
+    return socket.gethostname() or "localhost"
+
+
 class LocalExec(CoreExec):
     """
     Execute commands locally using subprocess.
@@ -325,6 +374,10 @@ class LocalExec(CoreExec):
         self.cmd = cmd
         self.exec_info = exec_info
         self.hostname = "localhost"
+        slot = self._slot_name()
+        self.exit_code = LocalSlot(slot)
+        self.stdout = LocalSlot(slot)
+        self.stderr = LocalSlot(slot)
 
         # Initialize output storage
         self.stdout[self.hostname] = ""
@@ -341,6 +394,10 @@ class LocalExec(CoreExec):
         # If not async, wait for completion
         if not exec_info.exec_async:
             self.wait(self.hostname)
+
+    def _slot_name(self) -> str:
+        """The key of this command's one slot: the host it runs on."""
+        return this_host()
 
     def get_cmd(self) -> str:
         """Get the command string"""

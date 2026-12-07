@@ -9,6 +9,7 @@ from .exec_info import ExecInfo, MpiExecInfo, ExecType
 from ..util.hostfile import Hostfile
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _DOUBLE_QUOTE_SPECIAL = re.compile(r'["$`\\]')
 
 
@@ -107,6 +108,18 @@ class LocalMpiExec(LocalExec):
         )
 
         super().__init__(mpi_cmd, local_info)
+
+    def _slot_name(self) -> str:
+        """``<launcher> on <host>``: the launcher's one exit status is for every rank."""
+        import os
+        import shlex
+        try:
+            words = shlex.split(self.cmd or '')
+        except ValueError:
+            words = (self.cmd or '').split()
+        words = [word for word in words if word != 'env' and not _ENV_ASSIGN.match(word)]
+        launcher = os.path.basename(words[0]) if words else 'the MPI launcher'
+        return f'{launcher} on {super()._slot_name()}'
 
     #: resource-graph network flavour of this launcher (see util.network)
     network_flavour = None

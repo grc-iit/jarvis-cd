@@ -182,10 +182,14 @@ class SshExec(LocalExec):
 
         # Override hostname for output tracking
         self.hostname = self.target_hostname
-        for table in (self.stdout, self.stderr, self.exit_code, self.processes,
-                      self.process_groups, self.windows_jobs, self.output_threads):
+        for table in (self.processes, self.process_groups, self.windows_jobs,
+                      self.output_threads):
             if "localhost" in table and self.hostname != "localhost":
                 table[self.hostname] = table.pop("localhost")
+
+    def _slot_name(self) -> str:
+        """The host the command runs on is the ssh target."""
+        return self.target_hostname
 
     def _build_step_command(self, inner: str) -> str:
         """``srun`` step on the target node of the current allocation."""

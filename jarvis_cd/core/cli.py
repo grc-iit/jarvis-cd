@@ -2511,6 +2511,9 @@ class JarvisCLI(ArgParse):
                   f"{document['nodes']} node(s), "
                   f"partition {document['partition'] or 'the site default'}, "
                   f"time {document['time'] or 'the site default'}")
+            if document.get("exclude_nodes"):
+                print("  leaves out: " + ", ".join(document["exclude_nodes"])
+                     + " (the run asked)")
             for component in document["components"]:
                 print(f"  {component['id']} ({component['package']}): "
                       f"{component['nodes']} node(s), ranks {component['ranks']}, "
