@@ -1290,6 +1290,16 @@ say). Leave a file the submitting host cannot read to START. Any check that
 can run here belongs here rather than in `start`, so a bad value never costs a
 queued job.
 
+The values include the install answers JARVIS has applied. When the site
+already has a copy and the person chose it (the `site_copy` question, or its
+recorded answer), the package's `install_method` reads `site`, whatever it
+declared, and `install_site` names the copy: `spack_hash`, `prefix`,
+`modules`. `install_site_choice.previous_method` keeps the method the package
+declared. A package that needs one exact build checks that build, for example
+`install_site['spack_hash']` or the executable's own hash, and does not refuse
+`install_method: site`: the person's choice of the site's copy of the very
+build it asked for is a valid way to run it.
+
 ### Configuration Access
 
 ```python
