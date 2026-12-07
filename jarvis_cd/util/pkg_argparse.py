@@ -13,7 +13,21 @@ Supported types in configure_menu:
 """
 
 from .argparse import ArgParse
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Mapping
+
+
+def menu_param_required(item: Mapping[str, Any]) -> bool:
+    """Whether a ``configure_menu`` entry declares a parameter the package needs.
+
+    An explicit ``required`` decides. Otherwise an entry with no ``default``
+    key is required: JARVIS never fills it, so the package's
+    ``self.config[name]`` would raise ``KeyError``. ``default: None`` declares
+    a value (``None``), so it is optional.
+    """
+    required = item.get("required")
+    if required is not None:
+        return required is True
+    return "default" not in item
 
 
 class PkgArgParse(ArgParse):

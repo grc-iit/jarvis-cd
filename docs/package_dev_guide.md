@@ -101,7 +101,7 @@ jarvis repo rm builtin
 | `jarvis repo add <path-or-git-url>` | `--ref REF`, `+force` | A directory is registered in place. A git URL (`https://`, `ssh://`, `git://`, `file://`, `git@host:org/repo.git`, or a local bare `*.git` repository) is cloned into `<JARVIS_ROOT>/repos/<name>`, where `<name>` is the URL basename without `.git`, with `-` and `.` replaced by `_` (see below); `--ref` is checked out, the layout is checked (a failed check deletes the clone). The URL and ref are read from the clone's git state, not recorded separately. An existing clone is refused unless `+force` is given. |
 | `jarvis repo update <name>` | `--ref REF` | Only for repositories added from a git URL: `git fetch --tags origin`, then a clone on a branch is reset with `git checkout -B <branch> origin/<branch>`; a detached clone is pinned and stays. `--ref` moves it: a branch as above, a tag or commit detached. Prints the resulting commit. A failed layout check restores the previous commit. |
 | `jarvis repo rm <name>` (`repo remove`) | | Unregisters every repository named `<name>` and deletes its clone if it lives in `<JARVIS_ROOT>/repos`. `builtin` also records `no_builtin: true` (see [Getting Started](getting_started.md#leaving-the-builtin-package-repository-out)). |
-| `jarvis repo list` (`repo ls`) | `+json` | Lists repositories, with the git URL, branch (or `pinned`) and commit of clones. `+json` prints one `jarvis.repos.v1` document instead: `{schema_version, builtin, repos: [{name, path, exists, git: {commit, url} or null, packages: [{name, dir, menu, contract, contract_error?}]}]}`. `menu` is the literal list the package's `_configure_menu` returns, read from `pkg.py` without importing it (`type` is its name, an entry value built by a call is left out, a menu that is not one literal list is `null`). `contract` is the package's `contract.yaml` as data, or `null`. No package code runs. |
+| `jarvis repo list` (`repo ls`) | `+json` | Lists repositories, with the git URL, branch (or `pinned`) and commit of clones. `+json` prints one `jarvis.repos.v1` document instead: `{schema_version, builtin, repos: [{name, path, exists, git: {commit, url} or null, packages: [{name, dir, menu, contract, contract_error?}]}]}`. `menu` is the literal list the package's `_configure_menu` returns, read from `pkg.py` without importing it (`type` is its name, an entry value built by a call is left out, a menu that is not one literal list is `null`). Each entry carries `required`, whether JARVIS refuses a run that leaves it unset (an explicit `required`, else no `default` key). `contract` is the package's `contract.yaml` as data, or `null`. No package code runs. |
 
 A cloned repository must use the same layout as a local one. Its name is the
 URL basename without `.git`, with `-` and `.` replaced by `_` so that it is a
@@ -1266,16 +1266,24 @@ Each parameter in `_configure_menu()` supports these fields:
 - **`name`** (required): Parameter name
 - **`msg`** (required): Description for help text
 - **`type`** (required): `str`, `int`, `float`, `bool`
-- **`default`**: Default value
+- **`default`**: Default value. An entry with no `default` key is required
+  (JARVIS never fills it, so `self.config[name]` would raise). `default: None`
+  is a value: the parameter is optional and reads `None` when nobody gives it.
 - **`choices`**: List of valid options
 - **`aliases`**: Alternative parameter names
-- **`required`**: Whether parameter is mandatory. JARVIS checks it against the
-  package's complete config (pipeline YAML values over defaults, or the stored
-  config plus a `pkg conf` update), and a missing one fails with
-  `Missing required configuration parameters for <pkg>: <names>`. Every
+- **`required`**: Whether parameter is mandatory; when present it decides,
+  whatever `default` says (`default: None, required: False` is optional,
+  `required: True` is required even with a default). JARVIS checks required
+  parameters against the package's complete config (pipeline YAML values over
+  defaults, or the stored config plus a `pkg conf` update) when it loads the
+  pipeline, so a missing one fails at plan time, before anything is sealed,
+  submitted or allocated, on every shape (local, ssh, any scheduler), with
+  `Missing required configuration parameters for <pkg>: <name> (<msg>)`. Every
   command exits 5 with it as a typed `configuration_required_missing` issue
-  (`details.missing` lists the names), and `ppl submit +plan` refuses the same
-  way before anything is planned.
+  (`details.missing` lists the names, `details.parameters` each `{name, msg}`),
+  and `ppl submit +plan` refuses the same way before anything is planned.
+  `ppl append` keeps one older rule as well: there an undeclared
+  `default: None` is required too.
 
 ### Checking a configuration before any job
 

@@ -90,18 +90,29 @@ class JarvisIssueError(RuntimeError):
 
 
 class RequiredConfigMissing(JarvisIssueError, ValueError):
-    """A package parameter declared ``required`` has no value: exit 5, typed.
+    """A package parameter the menu declares required has no value: exit 5, typed.
 
     It is a ``ValueError`` too, as the load always raised, so callers that
     catch that still do; the CLI prints it as a ``jarvis.refusal.v1`` with one
     ``configuration_required_missing`` issue whose ``details.missing`` lists the
-    parameters (and ``field`` names it when there is one).
+    parameters, ``details.parameters`` each one's ``name`` and menu ``msg``
+    (and ``field`` names it when there is one).
     """
 
-    def __init__(self, package_spec: str, missing: Sequence[str]):
+    def __init__(
+        self,
+        package_spec: str,
+        missing: Sequence[str],
+        descriptions: Optional[Mapping[str, str]] = None,
+    ):
+        descriptions = dict(descriptions or {})
+        named = [
+            f"{name} ({descriptions[name]})" if descriptions.get(name) else name
+            for name in missing
+        ]
         message = (
             f"Missing required configuration parameters for {package_spec}: "
-            f"{', '.join(missing)}"
+            f"{', '.join(named)}"
         )
         issue = make_jarvis_issue(
             kind="configuration_required_missing",
@@ -109,6 +120,18 @@ class RequiredConfigMissing(JarvisIssueError, ValueError):
             message=message,
             identity={"pkg_type": package_spec, "missing": sorted(missing)},
             field=missing[0] if len(missing) == 1 else None,
-            details={"pkg_type": package_spec, "missing": list(missing)},
+            details={
+                "pkg_type": package_spec,
+                "missing": list(missing),
+                "parameters": [
+                    {"name": name, "msg": descriptions.get(name, "")}
+                    for name in missing
+                ],
+            },
+            remedy=(
+                f"Give {', '.join(missing)} in the package's configuration; "
+                "the package's menu declares no default for "
+                f"{'it' if len(missing) == 1 else 'them'}."
+            ),
         )
         super().__init__([issue])

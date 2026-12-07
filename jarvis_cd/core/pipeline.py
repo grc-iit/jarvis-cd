@@ -57,6 +57,7 @@ from jarvis_cd.core.execution import (
     validate_pipeline_id,
 )
 from jarvis_cd.util.logger import logger
+from jarvis_cd.core.package_errors import log_package_failure
 from jarvis_cd.util.hostfile import Hostfile
 
 
@@ -3760,12 +3761,12 @@ class Pipeline:
                         raise StoppedOnRequest(
                             f"Pipeline stopped on request at package "
                             f"'{pkg_def['pkg_id']}': {e}") from e
-                    logger.error(f"Error starting package {pkg_def['pkg_id']}: {e}")
-                    self._component_state(pkg_def, "failed", reason=str(e))
+                    text = log_package_failure("starting", pkg_def, e)
+                    self._component_state(pkg_def, "failed", reason=text)
                     self._application_outcome["state"] = "failed"
                     self._application_outcome["failed_package"] = str(pkg_def["pkg_id"])
                     raise RuntimeError(
-                        f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {e}"
+                        f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {text}"
                     ) from e
             self._application_outcome["state"] = "completed"
             self._stop_services_after_steps(background, last_step_index)
@@ -4665,8 +4666,8 @@ class Pipeline:
                         self._component_stopped(pkg_def, "done", "stopped")
 
                 except Exception as e:
-                    logger.error(f"Error stopping package {pkg_def['pkg_id']}: {e}")
-                    self._component_stopped(pkg_def, "failed", f"stop failed: {e}")
+                    text = log_package_failure("stopping", pkg_def, e)
+                    self._component_stopped(pkg_def, "failed", f"stop failed: {text}")
                     failures.append(e)
             if failures:
                 raise ExceptionGroup("pipeline package stop failed", failures)
@@ -4790,7 +4791,7 @@ class Pipeline:
                     logger.success(f"[{pkg_def['pkg_type']}] [KILL] END")
 
                 except Exception as e:
-                    logger.error(f"Error killing package {pkg_def['pkg_id']}: {e}")
+                    log_package_failure("killing", pkg_def, e)
 
     def status(self) -> str:
         """Get status of the pipeline and its packages"""
@@ -5235,11 +5236,7 @@ class Pipeline:
             logger.success(f"[{pkg_def['pkg_type']}] [CONFIGURE] END")
 
         except Exception as e:
-            import traceback
-
-            logger.error(f"Error configuring {pkg_type_label} {pkg_def['pkg_id']}: {e}")
-            logger.error("Full traceback:")
-            traceback.print_exc()
+            log_package_failure(f"configuring {pkg_type_label}", pkg_def, e)
             raise
 
     def append(
@@ -5410,7 +5407,7 @@ class Pipeline:
                 logger.success(f"[{pkg_def['pkg_type']}] [CLEAN] END")
 
             except Exception as e:
-                logger.error(f"Error cleaning package {pkg_def['pkg_id']}: {e}")
+                log_package_failure("cleaning", pkg_def, e)
 
     def configure_package(self, pkg_id: str, config_args: List[str]) -> None:
         """
@@ -6388,13 +6385,21 @@ class Pipeline:
         """
         Validate that all required configuration parameters have values.
 
+        A parameter is required as its menu entry declares it
+        (:func:`~jarvis_cd.util.pkg_argparse.menu_param_required`): an explicit
+        ``required``, else no ``default`` key at all, a value JARVIS never
+        fills. A required parameter whose value is absent or ``None`` fails.
+
         :param package_spec: Package specification
         :param config: Configuration dictionary
-        :param explicit_only: Check only parameters declaring ``required: True``,
-            the set PkgArgParse enforces, rather than also treating
-            ``default=None`` as required
-        :raises ValueError: If required parameters are missing or None
+        :param explicit_only: Follow the menu's declaration only, rather than
+            also treating an undeclared ``default=None`` as required (the
+            historical ``ppl append`` convention)
+        :raises RequiredConfigMissing: If required parameters are missing or None
         """
+        from jarvis_cd.core.issues import RequiredConfigMissing
+        from jarvis_cd.util.pkg_argparse import menu_param_required
+
         try:
             # Create a temporary package definition to load the package
             temp_pkg_def = {
@@ -6413,33 +6418,33 @@ class Pipeline:
                 config_menu = pkg_instance.configure_menu()
                 if config_menu:
                     missing_required = []
+                    descriptions = {}
                     for menu_item in config_menu:
                         name = menu_item.get("name")
-                        default_value = menu_item.get("default")
-
-                        # Preserve the historical ``default=None`` convention,
-                        # while allowing packages with conditional profiles to
-                        # declare that a nullable-looking legacy setting is not
-                        # unconditionally required. PkgArgParse already treats
-                        # the explicit ``required`` field as authoritative.
-                        required = menu_item.get("required")
-                        if required is None and not explicit_only:
-                            required = default_value is None
+                        required = menu_param_required(menu_item)
+                        if (
+                            not required
+                            and not explicit_only
+                            and menu_item.get("required") is None
+                        ):
+                            required = menu_item.get("default") is None
                         if (
                             name
-                            and required is True
+                            and required
                             and (name not in config or config[name] is None)
                         ):
                             missing_required.append(name)
+                            if menu_item.get("msg"):
+                                descriptions[name] = str(menu_item["msg"])
 
                     if missing_required:
-                        from jarvis_cd.core.issues import RequiredConfigMissing
+                        raise RequiredConfigMissing(
+                            package_spec, missing_required, descriptions
+                        )
 
-                        raise RequiredConfigMissing(package_spec, missing_required)
-
+        except RequiredConfigMissing:
+            raise
         except Exception as e:
-            if "Missing required configuration parameters" in str(e):
-                raise  # Re-raise our validation error
             # Other errors during validation are not fatal
             print(f"Warning: Could not validate configuration for {package_spec}: {e}")
 
@@ -6910,9 +6915,9 @@ class Pipeline:
                     raise StoppedOnRequest(
                         f"Pipeline stopped on request at package '{pkg_def['pkg_id']}': {e}"
                     ) from e
-                logger.error(f"Error starting package {pkg_def['pkg_id']}: {e}")
+                text = log_package_failure("starting", pkg_def, e)
                 raise RuntimeError(
-                    f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {e}"
+                    f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {text}"
                 ) from e
 
     def _container_exec_failed(self, pkg_def: Dict[str, Any],
@@ -7219,7 +7224,7 @@ class Pipeline:
                     pkg_instance.stop()
                 logger.success(f"[{pkg_def['pkg_type']}] [STOP] END")
             except Exception as e:
-                logger.error(f"Error stopping package {pkg_def['pkg_id']}: {e}")
+                log_package_failure("stopping", pkg_def, e)
                 failures.append(e)
 
         # Bring down the containers
@@ -7280,7 +7285,7 @@ class Pipeline:
                     pkg_instance.kill()
                 logger.success(f"[{pkg_def['pkg_type']}] [KILL] END")
             except Exception as e:
-                logger.error(f"Error killing package {pkg_def['pkg_id']}: {e}")
+                log_package_failure("killing", pkg_def, e)
                 failures.append(e)
 
         # Force-remove containers
