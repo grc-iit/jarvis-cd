@@ -69,6 +69,8 @@ class ResourceGraph:
         self.install_placement: Optional[Dict[str, Any]] = None
         # site software copies the person confirmed, see core.site_copies
         self.software: Optional[List[Dict[str, Any]]] = None
+        # per-node facts the person confirmed, with provenance, see core.node_facts
+        self.node_facts: Optional[Dict[str, Any]] = None
         # per-node CPU topology the collector read (jarvis.resource-graph.cpu.v1)
         self.cpu: Optional[Dict[str, Any]] = None
 
@@ -226,6 +228,8 @@ class ResourceGraph:
             data['install_placement'] = self.install_placement
         if self.software:
             data['software'] = self.software
+        if self.node_facts:
+            data['node_facts'] = self.node_facts
         if self.cpu:
             data['cpu'] = self.cpu
         return data
@@ -281,13 +285,16 @@ class ResourceGraph:
         software = data.get('software')
         self.software = ([dict(item) for item in software if isinstance(item, dict)]
                          if isinstance(software, list) else None)
+        node_facts = data.get('node_facts')
+        self.node_facts = node_facts if isinstance(node_facts, dict) else None
         cpu = data.get('cpu')
         self.cpu = cpu if isinstance(cpu, dict) else None
 
         # Handle resource graph format with 'fs' section
         if ('fs' in data or self.net is not None or self.net_unparsed is not None
                 or self.install_placement is not None
-                or self.software is not None or self.cpu is not None):
+                or self.software is not None or self.node_facts is not None
+                or self.cpu is not None):
             # Determine hostname for resource graph files
             self.nodes[hostname] = []
 

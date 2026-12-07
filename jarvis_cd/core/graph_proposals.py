@@ -51,7 +51,7 @@ SOURCES = ("collector", "sysfs", "scheduler_config", "rg_build", "rg_load", "net
 PICK_ORDER = ("sysfs", "collector", "rg_build", "rg_load", "net_set", "scheduler_config")
 WHY = ("missing", "legacy_form", "missing_hosts", "differs")
 # Person records, not collected facts: never proposed.
-PERSON_SECTIONS = ("install_placement", "software")
+PERSON_SECTIONS = ("install_placement", "software", "node_facts")
 PROVENANCE_KEY = "confirmed"
 DEFAULT_SOURCES = {"cpu": "sysfs", "net": "collector"}
 
@@ -238,7 +238,7 @@ def propose_graph(graph: Dict[str, Any], *, source: Optional[str] = None,
     """Record every section of ``graph`` that differs from the graph file.
 
     ``sections`` limits which top-level sections are looked at (all but
-    the person's ``install_placement`` and ``software`` by default);
+    the person's ``install_placement``, ``software`` and ``node_facts`` by default);
     ``source`` names where they come from (``sysfs`` for ``cpu``,
     ``collector`` for ``net``, ``rg_build`` otherwise). Returns
     ``{"proposed": [sections], "proposals": <file>}``.
@@ -492,8 +492,8 @@ def write_graph_text(path: Path, text: str, *, mode: Optional[int] = None) -> Op
     return None
 
 
-def _write_site_copy(site: Path, section: str, value: Any, provenance: Dict[str, Any],
-                     *, from_copy: bool) -> Path:
+def _write_site_copy(site: Path, section: str, value: Any,
+                     provenance: Optional[Dict[str, Any]], *, from_copy: bool) -> Path:
     """Splice into the person's site copy (made from the cluster's bytes)."""
     import hashlib
 
@@ -562,6 +562,41 @@ def _forget_cached_graph() -> None:
         pass
 
 
+def write_section(section: str, value: Any,
+                  provenance: Optional[Dict[str, Any]]) -> Tuple[str, Path]:
+    """Write one person-confirmed section into the graph JARVIS reads.
+
+    The one write path for person-confirmed sections. Returns ``(written,
+    path)``: ``written`` is ``replaced``, ``in_place`` or ``site_copy``.
+    When the person can't write the cluster's file, the section goes into
+    the person's site copy, which then is the graph. Every other byte of
+    the graph and its mode are kept. Call it holding :func:`locked`.
+    Raises :class:`JarvisIssueError` with typed issues on refusal.
+    """
+    site = site_state.site_graph_file()
+    target = site_state.graph_file()
+    try:
+        if site is not None and target != site:
+            return "site_copy", _write_site_copy(site, section, value, provenance,
+                                                 from_copy=True)
+        real = Path(os.path.realpath(target))
+        new = splice_graph_text(_read_text(real), section, value, provenance,
+                                json_file=real.suffix.lower() == ".json")
+        how = write_graph_text(real, new)
+        if how is not None:
+            return how, real
+        if site is not None:
+            return "site_copy", _write_site_copy(site, section, value, provenance,
+                                                 from_copy=False)
+        raise PermissionError(f"{real} is not writable")
+    except GraphSpliceError as error:
+        raise _refuse("graph_confirm_refused", str(error), section=section,
+                      graph=str(target)) from error
+    except OSError as error:
+        raise _refuse("graph_confirm_unwritable", f"can't write {target}: {error}",
+                      section=section, graph=str(target)) from error
+
+
 def confirm(section: str, source: Optional[str] = None) -> Dict[str, Any]:
     """Write one proposed section into the graph; return ``jarvis.graph-confirm.v1``.
 
@@ -585,33 +620,7 @@ def confirm(section: str, source: Optional[str] = None) -> Dict[str, Any]:
         picked = alternatives[chosen]
         provenance = {"source": chosen, "proposed_at": picked.get("proposed_at"),
                       "confirmed_at": _now(), "detail": _trim(picked.get("detail") or {})}
-        value = picked.get("value")
-        site = site_state.site_graph_file()
-        target = site_state.graph_file()
-        try:
-            if site is not None and target != site:
-                written_path = _write_site_copy(site, section, value, provenance,
-                                                from_copy=True)
-                written = "site_copy"
-            else:
-                real = Path(os.path.realpath(target))
-                new = splice_graph_text(_read_text(real), section, value, provenance,
-                                        json_file=real.suffix.lower() == ".json")
-                how = write_graph_text(real, new)
-                if how is not None:
-                    written, written_path = how, real
-                elif site is not None:
-                    written_path = _write_site_copy(site, section, value, provenance,
-                                                    from_copy=False)
-                    written = "site_copy"
-                else:
-                    raise PermissionError(f"{real} is not writable")
-        except GraphSpliceError as error:
-            raise _refuse("graph_confirm_refused", str(error), section=section,
-                          graph=str(target)) from error
-        except OSError as error:
-            raise _refuse("graph_confirm_unwritable", f"can't write {target}: {error}",
-                          section=section, graph=str(target)) from error
+        written, written_path = write_section(section, picked.get("value"), provenance)
         document["sections"].pop(section, None)
         proposals = _save(document)
     _forget_cached_graph()
