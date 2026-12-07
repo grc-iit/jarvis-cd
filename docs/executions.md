@@ -149,7 +149,15 @@ These commands record their work in the execution's `metadata`:
   pipeline ended without a signal from JARVIS, a clean stop; `after_term` or
   `after_kill` when it had to be signalled), `child_return_code`, and
   `stop_wait` (seconds allowed for the pipeline to end on its own after a
-  successful `ppl stop`; absent when no such wait happened). When a package's
+  successful `ppl stop`; absent when no such wait happened). As soon as
+  `ppl stop` returns, before any signal, the entry records phase
+  `stop_ended`: `stop_ended_at`, `stop_return_code`, `stop_timed_out` (it
+  did not finish within `stop_timeout` seconds; exit 124) and
+  `stop_reached` (the packages whose `stop()` finished), so a cancel that
+  cuts the rest short still leaves the stop's end on record. `seen_lag_s`
+  is how long after the stop request was written the job saw it.
+  `child_reaped` is `false` when the child outlived its KILL grace (a
+  process stuck in I/O on a stalled shared filesystem). When a package's
   `stop()` declared how long its application needs
   (`Pkg.stopping_within`), `stop_window` holds `{until, until_epoch,
   packages}` (each package's `within_s`, `until`, `declared_at` and
@@ -157,12 +165,15 @@ These commands record their work in the execution's `metadata`:
   arrives while a stop is under way keeps `reason: stop_request` and sets
   `cancelled_during_stop: true`.
 - `stopped` (`jarvis.execution.stopped.v1`): written at finalization for any
-  stop request. It holds `requested_at`, `stop_window`, `ended`
+  stop request. It holds `requested_at`, `stop_window`, `clean` (false when
+  `ppl stop` timed out or exited nonzero), `fault` (that cause in one clause,
+  else null), `ended`
   (`on_its_own`, `after_term`, `after_kill` or `cancelled`), `progress`
   (each package's last counted progress: `current`, `total`, `unit`, `at`),
   `checkpoint` (`reported: false` when no package reports checkpoint
   artifacts; otherwise `after_request` and the `last` one), and `sentence`,
-  which says all of that in words.
+  which says all of that in words. A stop that was not clean never reads
+  "Stopped on request": its sentence starts with the stop's own fault.
 - `scheduler_job`: when the allocation really started, written once by the
   run (or install job) inside it, at the point every component is written
   `waiting` with hosts: `{provider, job_id, started_at, source}`.

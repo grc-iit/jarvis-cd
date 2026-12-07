@@ -144,6 +144,25 @@ class Entry:
             stamp = None
         return str(stamp or "at an unknown time")
 
+    def _seen_lag(self, written: str) -> Optional[float]:
+        """Seconds between the stop request's write and this job seeing it, if known."""
+        try:
+            moment = datetime.fromisoformat(written.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return max(0.0, time.time() - moment.timestamp())
+
+    def _stop_reached(self) -> List[str]:
+        """The packages whose ``stop()`` finished in this execution (``stopped-packages.json``)."""
+        if not self.arguments.snapshot_dir:
+            return []
+        path = Path(self.arguments.snapshot_dir) / "stopped-packages.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return [str(item) for item in (data.get("packages") or [])] if isinstance(data, dict) else []
+
     def _stop_window(self) -> Optional[dict]:
         """The latest end the stopped packages declared (``Pkg.stopping_within``), if any."""
         if not self.arguments.snapshot_dir:
@@ -158,7 +177,11 @@ class Entry:
                             child_ended: Optional[str] = None,
                             child_return_code: Optional[int] = None,
                             stop_wait: Optional[int] = None,
-                            stop_window: Optional[dict] = None) -> Optional[str]:
+                            stop_window: Optional[dict] = None,
+                            stop_timed_out: Optional[bool] = None,
+                            stop_timeout: Optional[float] = None,
+                            stop_reached: Optional[List[str]] = None,
+                            seen_lag_s: Optional[float] = None) -> Optional[str]:
         if self.root is None:
             return None
         from jarvis_cd.core.execution import record_scheduler_termination
@@ -168,7 +191,9 @@ class Entry:
                 self.root, self.root.name, phase=phase, signal_name=signal_name,
                 stop_return_code=stop_return_code, child_reaped=child_reaped,
                 child_ended=child_ended, child_return_code=child_return_code,
-                stop_wait=stop_wait, stop_window=stop_window)
+                stop_wait=stop_wait, stop_window=stop_window,
+                stop_timed_out=stop_timed_out, stop_timeout=stop_timeout,
+                stop_reached=stop_reached, seen_lag_s=seen_lag_s)
         except Exception as exc:
             print(f"JARVIS: could not record termination: {exc}", file=sys.stderr)
             return None
@@ -242,14 +267,16 @@ class Entry:
         seconds before KILL. ``termination.child_ended`` records which
         happened.
         """
+        written = self._stop_requested_at() if by_file else None
+        lag = self._seen_lag(written) if written else None
         reason = self._record_termination(phase="received",
-                                          signal_name=signal_name or "TERM")
+                                          signal_name=signal_name or "TERM",
+                                          seen_lag_s=lag)
         if reason is None:
             reason = "stop_request" if by_file else "scheduler"
         print(f"JARVIS: termination reason={reason}", flush=True)
         if by_file:
-            print(f"JARVIS: stop request written {self._stop_requested_at()}, "
-                  f"seen {_utc_now()}", flush=True)
+            print(f"JARVIS: stop request written {written}, seen {_utc_now()}", flush=True)
         stop_rc: Optional[int] = None
         stop_wait: Optional[int] = None
         ended_on_its_own = False
@@ -260,6 +287,20 @@ class Entry:
                                  _environment(self.arguments, "stop"),
                                  timeout=self.arguments.stop_timeout)
             print(f"JARVIS: ppl stop END rc={stop_rc}", flush=True)
+            # Kept before any signal: a cancel that cuts the rest short leaves it on record.
+            timed_out = stop_rc == 124
+            reached = self._stop_reached()
+            self._record_termination(phase="stop_ended", stop_return_code=stop_rc,
+                                     stop_timed_out=timed_out,
+                                     stop_timeout=self.arguments.stop_timeout,
+                                     stop_reached=reached)
+            if stop_rc:
+                done = ", ".join(reached) if reached else "none"
+                print(("JARVIS: ppl stop did not finish within "
+                       f"{self.arguments.stop_timeout}s" if timed_out
+                       else f"JARVIS: ppl stop failed rc={stop_rc}")
+                      + f"; packages whose stop() finished: {done}; "
+                      "this is not a clean stop, TERMing the pipeline child", flush=True)
             if stop_rc == 0:
                 wait_seconds: int = self.arguments.stop_wait
                 window = self._stop_window()
@@ -274,6 +315,7 @@ class Entry:
                       "to exit on its own", flush=True)
                 ended_on_its_own = self._wait_for_exit(child, wait_seconds)
         if ended_on_its_own:
+            reaped = True
             child_ended = "on_its_own"
             print(f"JARVIS: pipeline child exited on its own rc={child.returncode}",
                   flush=True)
@@ -290,17 +332,27 @@ class Entry:
                 print("JARVIS: pipeline child still running after stop; sending TERM",
                       flush=True)
             child_ended = "on_its_own" if child.poll() is not None else "after_term"
+            reaped = True
             _signal_tree(child, signal.SIGTERM)
             try:
                 child.wait(timeout=self.arguments.stop_grace)
             except subprocess.TimeoutExpired:
                 print("JARVIS: pipeline child ignored TERM; sending KILL", flush=True)
                 _signal_tree(child, getattr(signal, "SIGKILL", signal.SIGTERM))
-                child.wait()
                 child_ended = "after_kill"
-        print(f"JARVIS: pipeline child reaped ({child_ended})", flush=True)
+                # A process stuck in uninterruptible I/O (a stalled shared filesystem)
+                # outlives KILL; the record must not wait on it forever.
+                try:
+                    child.wait(timeout=self.arguments.stop_grace)
+                except subprocess.TimeoutExpired:
+                    reaped = False
+                    print("JARVIS: pipeline child still running after KILL "
+                          f"({self.arguments.stop_grace}s); recording and leaving it",
+                          flush=True)
+        print(f"JARVIS: pipeline child {'reaped' if reaped else 'not reaped'} "
+              f"({child_ended})", flush=True)
         self._record_termination(phase="stopped", stop_return_code=stop_rc,
-                                 child_reaped=True, child_ended=child_ended,
+                                 child_reaped=reaped, child_ended=child_ended,
                                  child_return_code=child.returncode,
                                  stop_wait=stop_wait)
         if reason == "stop_request":

@@ -2210,3 +2210,10 @@ def test_package_alias_cannot_overwrite_core_artifact_index(tmp_path: Path) -> N
         "jarvis.core",
         "site.application",
     }
+
+def test_a_stop_that_timed_out_is_not_called_clean() -> None:
+    termination = {"stop_return_code": 124, "stop_timed_out": True, "stop_timeout": 60,
+                   "stop_reached": []}
+    assert execution_module.stop_fault(termination) == (
+        "ppl stop did not finish within 60 s (exit 124); no package's stop() had finished")
+    assert execution_module.stop_fault({"stop_return_code": 0}) is None

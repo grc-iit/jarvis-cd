@@ -2353,6 +2353,29 @@ def _control_requested(value: Any) -> bool:
 
 
 STOPPED_SCHEMA = "jarvis.execution.stopped.v1"
+#: A stop request seen this many seconds after it was written is worth saying
+STOP_SEEN_LAG_S = 10.0
+
+
+def stop_fault(termination: Mapping[str, Any]) -> Optional[str]:
+    """Why ``ppl stop`` itself did not finish cleanly, from the termination record, or None.
+
+    A ``ppl stop`` that timed out or exited nonzero is not a clean stop, whatever
+    happened to the application afterwards; this says so in one clause.
+    """
+    rc = termination.get("stop_return_code")
+    reached = termination.get("stop_reached")
+    got = ""
+    if isinstance(reached, list):
+        got = (f"; the packages whose stop() finished: {', '.join(map(str, reached))}"
+               if reached else "; no package's stop() had finished")
+    if termination.get("stop_timed_out"):
+        limit = termination.get("stop_timeout")
+        within = f" within {_number(limit)} s" if isinstance(limit, (int, float)) else ""
+        return f"ppl stop did not finish{within} (exit {rc if rc is not None else 124}){got}"
+    if isinstance(rc, int) and rc != 0:
+        return f"ppl stop exited with status {rc}{got}"
+    return None
 
 
 def _epoch(stamp: Any) -> Optional[float]:
@@ -2436,7 +2459,15 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
     window = termination.get("stop_window")
     reached = _stop_progress(store, execution_id)
     checkpoint = _stop_checkpoints(store, execution_id, requested)
-    parts = [f"Stopped on request (asked at {stop.get('requested_at') or 'an unknown time'})."]
+    asked_at = stop.get("requested_at") or "an unknown time"
+    fault = stop_fault(termination)
+    if fault:
+        parts = [f"Asked to stop at {asked_at}, but the stop did not finish: {fault}."]
+    else:
+        parts = [f"Stopped on request (asked at {asked_at})."]
+    lag = termination.get("seen_lag_s")
+    if isinstance(lag, (int, float)) and lag >= STOP_SEEN_LAG_S:
+        parts.append(f"The job saw the request {_number(lag)} s after it was written.")
     if isinstance(window, Mapping):
         named = []
         for package_id, declared in sorted((window.get("packages") or {}).items()):
@@ -2452,6 +2483,8 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
     elif ended in ("after_term", "after_kill"):
         parts.append("It did not end in time; JARVIS "
                      + ("signalled it." if ended == "after_term" else "killed it."))
+    if termination.get("child_reaped") is False:
+        parts.append("It was still running after KILL when JARVIS last looked.")
     for got in reached:
         line = f"{got['package_id']} reached {_number(got['current'])}"
         if got.get("total") is not None:
@@ -2474,6 +2507,8 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
         "schema_version": STOPPED_SCHEMA,
         "requested_at": stop.get("requested_at"),
         "stop_window": dict(window) if isinstance(window, Mapping) else None,
+        "clean": fault is None,
+        "fault": fault,
         "ended": ("cancelled" if termination.get("cancelled_during_stop")
                   or (canceled and ended != "on_its_own") else ended),
         "progress": reached,
@@ -2517,13 +2552,18 @@ def finalize_execution(
     stopped_metadata = {"stopped": stopped} if stopped else None
     said = f": {stopped['sentence']}" if stopped else ""
     if canceled:
+        if stopped and not stopped.get("clean"):
+            error = "the stop request did not finish, then canceled by jarvis execution cancel"
+        elif stopped:
+            error = "stopped on request, then canceled by jarvis execution cancel"
+        else:
+            error = "canceled by jarvis execution cancel"
         return store.update(
             validated_id,
             state="canceled",
             terminal=True,
             return_code=return_code,
-            error=("stopped on request, then canceled by jarvis execution cancel" + said
-                   if stopped else "canceled by jarvis execution cancel"),
+            error=error + said,
             metadata=stopped_metadata,
         )
     if return_code == 0:
@@ -2543,7 +2583,7 @@ def finalize_execution(
             return_code=return_code,
             error=(
                 "jarvis execution stop could not stop the pipeline cleanly; "
-                f"scheduler script exited with status {return_code}"
+                f"scheduler script exited with status {return_code}" + said
             ),
             metadata=stopped_metadata,
         )
@@ -2571,6 +2611,10 @@ def record_scheduler_termination(
     child_return_code: Optional[int] = None,
     stop_wait: Optional[int] = None,
     stop_window: Optional[Mapping[str, Any]] = None,
+    stop_timed_out: Optional[bool] = None,
+    stop_timeout: Optional[float] = None,
+    stop_reached: Optional[list[str]] = None,
+    seen_lag_s: Optional[float] = None,
 ) -> str:
     """Record a batch-shell TERM in the execution record and return its reason.
 
@@ -2585,9 +2629,19 @@ def record_scheduler_termination(
     until ``stop_window.until`` when a package declared one (phase
     ``stopping``). ``child_ended`` says how the child ended: ``on_its_own`` (no
     signal from JARVIS, a clean stop), ``after_term`` or ``after_kill``.
+    ``child_reaped`` is false when the child outlived its KILL grace.
+
+    Phase ``stop_ended`` records ``ppl stop``'s own end as soon as it returns,
+    before JARVIS signals anything, so a scheduler cancel that cuts the rest
+    short leaves it on record: ``stop_return_code``, ``stop_timed_out`` (it
+    did not finish within ``stop_timeout`` seconds) and ``stop_reached`` (the
+    packages whose ``stop()`` finished). Phase ``received`` keeps
+    ``seen_lag_s``: how long after the stop request was written the job saw it.
     """
-    if phase not in {"received", "stopping", "stopped"}:
-        raise ValueError("termination phase must be 'received', 'stopping' or 'stopped'")
+    if phase not in {"received", "stop_ended", "stopping", "stopped"}:
+        raise ValueError(
+            "termination phase must be 'received', 'stop_ended', 'stopping' or 'stopped'"
+        )
     if child_ended is not None and child_ended not in _CHILD_ENDED:
         raise ValueError(
             "termination child_ended must be one of " + ", ".join(sorted(_CHILD_ENDED))
@@ -2616,6 +2670,18 @@ def record_scheduler_termination(
     if phase == "received":
         termination["signal"] = signal_name or "TERM"
         termination["received_at"] = _utc_now()
+        if seen_lag_s is not None:
+            termination["seen_lag_s"] = round(float(seen_lag_s), 1)
+    elif phase == "stop_ended":
+        termination["stop_ended_at"] = _utc_now()
+        if stop_return_code is not None:
+            termination["stop_return_code"] = stop_return_code
+        if stop_timed_out is not None:
+            termination["stop_timed_out"] = stop_timed_out
+        if stop_timeout is not None:
+            termination["stop_timeout"] = stop_timeout
+        if stop_reached is not None:
+            termination["stop_reached"] = sorted(stop_reached)
     elif phase == "stopping":
         if stop_window is not None:
             termination["stop_window"] = json.loads(json.dumps(stop_window, default=str))

@@ -145,3 +145,16 @@ def test_stop_request_signals_an_application_that_does_not_end(tmp_path, monkeyp
     assert entry.terminate(child, None, by_file=True) == 0
     assert recorded["stopped"]["child_ended"] == "after_term"
     assert child.returncode != 0
+
+
+def test_a_timed_out_stop_is_recorded_before_any_signal_and_is_not_clean(tmp_path, monkeypatch):
+    entry, _abort, recorded = _stopping_entry(tmp_path, monkeypatch, stop_wait=30)
+    monkeypatch.setattr(entry_module, "_run_steps", lambda commands, env, timeout=None: 124)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             start_new_session=True)
+    assert entry.terminate(child, None, by_file=True) == 1
+    assert list(recorded) == ["received", "stop_ended", "stopped"]
+    assert recorded["stop_ended"]["stop_timed_out"] is True
+    assert recorded["stop_ended"]["stop_reached"] == []
+    assert recorded["stopped"]["child_ended"] == "after_term"
+    assert recorded["stopped"]["stop_wait"] is None
