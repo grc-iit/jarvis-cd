@@ -117,6 +117,12 @@ print(f"Output: {executor.stdout['localhost']}")
 print(f"Errors: {executor.stderr['localhost']}")
 ```
 
+A local command has one slot, keyed by the host it really ran on, so
+printing `executor.exit_code` shows `{'ares-comp-10': 1}`. An MPI launch
+keys it `<launcher> on <host>`, for example `{'mpiexec on ares-comp-10': 213}`:
+that is the launcher's one exit status, not a per-node result. The key
+`'localhost'` still reads and writes that one slot.
+
 ### SshExec
 
 Execute a command on one host. How it gets there depends on where JARVIS runs:
