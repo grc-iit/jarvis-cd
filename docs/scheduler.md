@@ -606,9 +606,14 @@ which schedulers send one), the entry does this, in order:
    by when. The job's walltime still ends it.
 4. If the child is still running (always, after a failed or timed-out
    `ppl stop`, a cancel or a scheduler TERM), TERMs the pipeline child and its
-   descendants, waits up to `stop_grace`, KILLs whatever is left, and reaps
-   the child. A child that ended on its own only has stragglers in its process
-   group TERMed.
+   descendants, waits up to `stop_grace`, KILLs whatever is left, and waits
+   `stop_grace` once more for it to be reaped. A child stuck in I/O (a
+   stalled shared filesystem) can outlive KILL; it is recorded as
+   `child_reaped: false` rather than waited on forever. A child that ended on
+   its own only has stragglers in its process group TERMed. Before any of
+   this, the moment `ppl stop` returns, its end is recorded (phase
+   `stop_ended`: its exit, whether it timed out, which packages' `stop()`
+   finished), and a stop that was not clean is printed with its cause.
 5. Records `stopped_at`, `stop_return_code`, `child_reaped`, `child_ended`
    (`on_its_own`: no signal from JARVIS, a clean stop; `after_term`;
    `after_kill`), `child_return_code`, and `stop_wait` (the seconds it
