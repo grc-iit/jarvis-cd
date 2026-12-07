@@ -210,7 +210,7 @@ path as `component_states`.
 | `state` | `waiting`, `starting`, `running`, `done`, `failed` or `cancelled` |
 | `hosts` | the nodes the component got: the allocation hostfile narrowed by its `host_slice`. `null` while the job is queued |
 | `at` | UTC timestamp |
-| `reason` | why, when there is one: `queued`, `service ready`, `returned`, `stopped`, `stopped after the last step (after_steps)`, `not started`, the exception text, or `execution <state>: <error>` |
+| `reason` | why, when there is one: `queued`, `service ready`, `returned`, `stopped`, `stopped after the last step (after_steps)`, `not started`, a package failure as `<ExceptionType>: <message> (at <file>:<line> in <function>)` (the innermost frame in the package's own directory; the full traceback goes to the job's stdout log), or `execution <state>: <error>` |
 
 The transitions:
 
