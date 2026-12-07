@@ -271,6 +271,33 @@ class TestPipelineCoverage(unittest.TestCase):
                     {"pkg_type": "demo.req", "nprocs": 2}, "req"
                 )
 
+    def test_package_definition_requires_a_menu_entry_without_default(self):
+        """No ``default`` key means required; ``default: None`` stays optional."""
+        from jarvis_cd.core.issues import RequiredConfigMissing
+        from jarvis_cd.util.pkg_argparse import PkgArgParse
+
+        menu = [
+            {"name": "nprocs", "type": int, "msg": "MPI ranks"},
+            {"name": "hint", "type": str, "default": None},
+        ]
+        package = SimpleNamespace(
+            configure_menu=lambda: menu,
+            get_argparse=lambda: PkgArgParse("noreq", menu),
+        )
+        pipeline = self._make_pipeline("pkgdef_nodefault")
+        with patch.object(pipeline, "_load_package_instance", return_value=package):
+            entry = pipeline._process_package_definition(
+                {"pkg_type": "demo.noreq", "nprocs": 4}, "noreq"
+            )
+            self.assertIsNone(entry["config"]["hint"])
+            with self.assertRaises(RequiredConfigMissing) as ctx:
+                pipeline._process_package_definition({"pkg_type": "demo.noreq"}, "noreq")
+        self.assertIn("demo.noreq: nprocs (MPI ranks)", str(ctx.exception))
+        [issue] = ctx.exception.issues
+        self.assertEqual(
+            issue["details"]["parameters"], [{"name": "nprocs", "msg": "MPI ranks"}]
+        )
+
     def test_append_rejects_unknown_package_setting_atomically(self):
         """Invalid package settings cannot leave a partially appended step."""
         pipeline = self._make_pipeline("append_unknown")

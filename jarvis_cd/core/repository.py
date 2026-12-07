@@ -127,9 +127,14 @@ def static_menu(source: str) -> Optional[List[Dict[str, Any]]]:
     """The literal list a ``pkg.py``'s ``_configure_menu`` returns, read without importing it.
 
     ``type`` is its name (``int``, ``str``). An entry value built by a call is
-    left out; a menu that is not one literal list is ``None``. Listing a
-    repository so never runs its code.
+    left out; a menu that is not one literal list is ``None``. Each entry's
+    ``required`` is what JARVIS enforces for it
+    (:func:`~jarvis_cd.util.pkg_argparse.menu_param_required`, from the keys
+    the entry declares, including one whose value is built by a call).
+    Listing a repository so never runs its code.
     """
+    from jarvis_cd.util.pkg_argparse import menu_param_required
+
     try:
         tree = ast.parse(source.lstrip("\ufeff"))
     except SyntaxError:
@@ -145,11 +150,13 @@ def static_menu(source: str) -> Optional[List[Dict[str, Any]]]:
             if not isinstance(element, ast.Dict):
                 return None
             entry: Dict[str, Any] = {}
+            declared: Dict[str, Any] = {}
             for key_node, value_node in zip(element.keys, element.values):
                 if key_node is None:
                     return None
                 try:
                     key = ast.literal_eval(key_node)
+                    declared[str(key)] = None
                     entry[str(key)] = (
                         getattr(value_node, "id", None)
                         if key == "type"
@@ -158,6 +165,7 @@ def static_menu(source: str) -> Optional[List[Dict[str, Any]]]:
                 except (ValueError, TypeError, SyntaxError):
                     continue
             if isinstance(entry.get("name"), str):
+                entry["required"] = menu_param_required({**declared, **entry})
                 entries.append(entry)
         return entries
     return None

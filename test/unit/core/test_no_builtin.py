@@ -213,7 +213,9 @@ def test_repo_list_json_reads_menus_and_contracts_without_importing(
         "class Hello:\n"
         "    def _configure_menu(self):\n"
         "        return [{'name': 'out', 'msg': 'where', 'type': str, 'default': 'o',\n"
-        "                 'bind': make()}]\n",
+        "                 'bind': make()},\n"
+        "                {'name': 'n', 'msg': 'ranks', 'type': int},\n"
+        "                {'name': 'p', 'msg': 'path', 'type': str, 'default': here()}]\n",
         encoding="utf-8",
     )
     (package / "contract.yaml").write_text("version: 0.3.0\n", encoding="utf-8")
@@ -243,7 +245,17 @@ def test_repo_list_json_reads_menus_and_contracts_without_importing(
         {
             "name": "hello",
             "dir": str(package),
-            "menu": [{"name": "out", "msg": "where", "type": "str", "default": "o"}],
+            "menu": [
+                {
+                    "name": "out",
+                    "msg": "where",
+                    "type": "str",
+                    "default": "o",
+                    "required": False,
+                },
+                {"name": "n", "msg": "ranks", "type": "int", "required": True},
+                {"name": "p", "msg": "path", "type": "str", "required": False},
+            ],
             "contract": {"version": "0.3.0"},
         },
     ]
