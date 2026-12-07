@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import sys
 import tempfile
 import time
@@ -37,6 +38,7 @@ from jarvis_cd.core import queues
 _DIRECTIVE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 _HOST_SUFFIX = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _MEMORY = re.compile(r"^([0-9]+)([KMGT]?)B?$", re.IGNORECASE)
+_NODE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 
 #: JARVIS scheduler names; each is also the PSI/J executor name
 SUPPORTED_SCHEDULERS = ("slurm", "pbs", "lsf", "flux", "cobalt", "local")
@@ -150,6 +152,41 @@ def _validated_single_line(value: Any, *, field: str, limit: int = 4096) -> str:
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise ValueError(f"scheduler.{field} cannot contain control characters")
     return value
+
+
+#: schedulers whose PSI/J executor cannot leave named nodes out, and why
+_EXCLUDE_UNSUPPORTED = {
+    "pbs": "PBS's qsub has no option that leaves named nodes out of a job",
+    "cobalt": "Cobalt's qsub has no option that leaves named nodes out of a job",
+    "flux": "PSI/J's Flux executor passes no custom attributes to Flux",
+}
+
+
+def _excluded_nodes(value: Any) -> List[str]:
+    """``scheduler.exclude_nodes``: host names (a list or a comma string), deduplicated."""
+    if value is None or value == "" or value == []:
+        return []
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)) or len(items) > 1024:
+        raise ValueError("scheduler.exclude_nodes must be a list of host names")
+    names: List[str] = []
+    for item in items:
+        name = item.strip() if isinstance(item, str) else ""
+        if _NODE_NAME.fullmatch(name) is None:
+            raise ValueError(f"scheduler.exclude_nodes: {item!r} is not a host name")
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _names_host(host: str, names: List[str]) -> bool:
+    """Whether ``host`` is one of ``names``, by full or short (first label) name."""
+    if host in names:
+        return True
+    if host.replace(".", "").isdigit():
+        return False
+    short = host.split(".", 1)[0]
+    return any(name.split(".", 1)[0] == short for name in names)
 
 
 #: ``scheduler.name`` values that ask JARVIS to use the host's scheduler
@@ -284,6 +321,7 @@ _STRUCTURAL_KEYS = {
     "stop_grace",
     "output",
     "error",
+    "exclude_nodes",
 }
 #: scheduler key -> ResourceSpecV1 field (positive integers)
 _RESOURCE_KEYS = {
@@ -456,6 +494,27 @@ class Scheduler:
                 _validated_single_line(host, field="hostfile", limit=255)
                 for host in local_hosts
             ]
+        # Nodes the run asks to leave out (a recorded unit fault, say). JARVIS
+        # never picks them itself; it only carries the run's request.
+        self.exclude_nodes = _excluded_nodes(self.spec.get("exclude_nodes"))
+        if self.NAME == "local" and self.exclude_nodes:
+            if self.local_hosts:
+                kept = [
+                    host
+                    for host in self.local_hosts
+                    if not _names_host(host, self.exclude_nodes)
+                ]
+                if not kept:
+                    raise ValueError(
+                        "scheduler.exclude_nodes leaves out every host in the "
+                        "hostfile, so the job has nowhere to run"
+                    )
+                self.local_hosts = kept
+            elif _names_host(socket.gethostname(), self.exclude_nodes):
+                raise ValueError(
+                    "scheduler.exclude_nodes leaves out this host, and with no "
+                    "hostfile a local job runs only here"
+                )
         if install_on_load is not None and install_on_load not in (
             "install",
             "check",
@@ -536,6 +595,8 @@ class Scheduler:
                             "scheduler.sbatch_args entries must be single --flag tokens"
                         )
                 continue
+            if key == "exclude_nodes":
+                continue
             if value is None or isinstance(value, bool):
                 continue
             if isinstance(value, int):
@@ -608,6 +669,34 @@ class Scheduler:
                     f"scheduler.sbatch_args {raw}: give the flag a value (--flag=value)"
                 )
             custom[f"slurm.{flag}"] = value
+        if self.exclude_nodes and self.NAME != "local":
+            if self.NAME in _EXCLUDE_UNSUPPORTED:
+                raise ValueError(
+                    f"scheduler.exclude_nodes: {_EXCLUDE_UNSUPPORTED[self.NAME]}, "
+                    f"so JARVIS cannot leave {', '.join(self.exclude_nodes)} out "
+                    "of this job"
+                )
+            if self.NAME == "slurm":
+                earlier = [
+                    name.strip()
+                    for name in custom.get("slurm.exclude", "").split(",")
+                    if name.strip()
+                ]
+                custom["slurm.exclude"] = ",".join(
+                    dict.fromkeys(earlier + self.exclude_nodes)
+                )
+            elif self.NAME == "lsf":
+                if "lsf.R" in custom:
+                    raise ValueError(
+                        "scheduler.exclude_nodes: this job already sets an LSF "
+                        "resource requirement (R), and JARVIS will not rewrite it; "
+                        "add hname!='<host>' to that select[] instead"
+                    )
+                custom["lsf.R"] = (
+                    "select["
+                    + " && ".join(f"hname!='{name}'" for name in self.exclude_nodes)
+                    + "]"
+                )
         cores = queues.core_request(self.NAME, self.spec)
         if cores["source"] == "jarvis":
             custom.setdefault(
@@ -730,6 +819,8 @@ class Scheduler:
         }
         if self.local_hosts:
             description["local_hosts"] = list(self.local_hosts)
+        if self.exclude_nodes:
+            description["exclude_nodes"] = list(self.exclude_nodes)
         return description
 
     def render(self) -> str:

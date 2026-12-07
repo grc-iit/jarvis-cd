@@ -141,6 +141,7 @@ pkgs:
 | `stop_timeout` | (used by Jarvis) | Seconds `jarvis ppl stop` may take after `jarvis execution stop` (default 60, 1..86400) |
 | `stop_wait` | (used by Jarvis) | Seconds the pipeline child gets to exit on its own after a successful `ppl stop`, before it is signalled (default 120, 0..86400; `0` signals at once). A package's `stop()` often only asks its application to end (a file it polls, a signal it handles at its next step). A package that calls `stopping_within()` from `stop()` extends the wait to the deadline it declared |
 | `stop_grace` | (used by Jarvis) | Seconds the pipeline child gets after TERM before KILL (default 20, 0..3600, below Slurm's usual 30 s KillWait) |
+| `exclude_nodes` | Slurm `custom_attributes["slurm.exclude"]`, LSF `custom_attributes["lsf.R"]` | Host names the run asks to leave out (a list, or one comma string). See [Leaving nodes out](#leaving-nodes-out) |
 
 A Slurm job that requests ranks also gets `slurm.ntasks-per-core: 1` (see
 [Whole cores per rank](#whole-cores-per-rank)). PSI/J always renders the
@@ -150,6 +151,35 @@ resource spec (1 when unset), plus the job's memory and duration.
 Refused before anything is submitted: `array`, `cluster`/`clusters`,
 `hetjob`/`packjob` (as keys or as `sbatch_args` flags). One execution is one
 job on one homogeneous node set; submit one execution per array element.
+
+### Leaving nodes out
+
+A run can leave named nodes out of its job, for example a node with a fault
+it has recorded:
+
+```yaml
+scheduler:
+  name: slurm
+  nodes: 4
+  exclude_nodes: [ares-comp-19]
+```
+
+JARVIS never leaves a node out on its own. It carries only what the run asks
+for, in the sealed job description (`exclude_nodes` and the scheduler's own
+attribute), in the `+plan` document (`exclude_nodes`), and in the plan's text
+("leaves out: …"). A plan that leaves no node out is unchanged.
+
+| Scheduler | How the node is left out |
+|-----------|--------------------------|
+| `slurm` | `slurm.exclude`, rendered `#SBATCH --exclude="ares-comp-19"`, merged with any `exclude` already given |
+| `lsf` | `lsf.R: select[hname!='ares-comp-19']`, rendered `#BSUB -R "…"`. A job that already sets `R` is refused: add the `hname` clause to that `select[]` yourself |
+| `local` (`none`) | the host is dropped from the job's nodefile; matched by full or short name. Leaving out every host, or this host when there is no hostfile, is refused |
+| `pbs`, `cobalt` | refused: their `qsub` has no option that leaves named nodes out |
+| `flux` | refused: PSI/J's Flux executor passes no custom attributes to Flux |
+
+A refusal names the scheduler and the nodes, before anything is submitted.
+A pipeline with no `scheduler:` block runs on its hostfile: leave the node
+out of that hostfile.
 
 ### Node count of the job
 
