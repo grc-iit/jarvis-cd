@@ -165,6 +165,48 @@ as `JARVIS_RESOURCE_GRAPH` names the file it copies; later confirms splice
 into the copy. `graph_status.copy.source_changed` says when the cluster's
 file has changed since the copy was made.
 
+### Node facts
+
+A `node_facts` section records what was measured about single nodes: a
+clock, that a node is slow or unhealthy, anything else. Keys are open
+dotted names (`cpu.clock_ghz`, `health`); the value is any JSON value, and
+`null` records an explicit unknown. A node or key that is not listed is
+unknown. Each fact carries its provenance: `measured` (`by`, `method`,
+`at`, and the `evidence` verbatim), `recorded` (`by`, `at`, `reason`) and,
+when it replaced one, the `previous` fact.
+
+```yaml
+node_facts:
+  schema_version: jarvis.resource-graph.node-facts.v1
+  nodes:
+    node-07:
+      cpu.clock_ghz:
+        value: 0.8
+        measured: {by: agent, method: "cat /proc/cpuinfo", at: ..., evidence: "cpu MHz : 800.000"}
+        recorded: {by: person, at: ..., reason: "slower pilot rank"}
+```
+
+A fact is the person's record, never a collected one, so it is never
+proposed, and `rg build`, `rg load` and `rg net set|clear` keep it. It is
+written through the same path as `jarvis rg confirm`: every other byte is
+kept, and when the person can't write the cluster's file it goes into the
+site copy. JARVIS never acts on a fact itself; reading it and choosing a
+placement (for example a Slurm exclude) stays the caller's.
+
+```bash
+jarvis rg nodefacts show [NODE] [+json]
+jarvis rg nodefacts set NODE KEY VALUE evidence=... method=... measured_by=... \
+    [measured_at=...] [recorded_by=...] [reason=...] [+json]
+jarvis rg nodefacts clear NODE KEY [recorded_by=...] [reason=...] [+json]
+```
+
+`show +json` prints `{"schema_version": "jarvis.node-facts.v1", "graph",
+"origin", "nodes", "count", "unknown"}`. `set` and `clear` print
+`jarvis.node-fact-record.v1` (`action`, `node`, `key`, `fact` or
+`dropped`, `graph`, `written`). A missing value, evidence, method or
+`measured_by` is refused with `node_fact_invalid`; clearing a fact that is
+not there is refused with `node_fact_missing`.
+
 ### Key Components
 
 - **ResourceGraphManager**: Coordinates resource collection across the cluster

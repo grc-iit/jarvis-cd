@@ -411,6 +411,7 @@ class ResourceGraphManager:
             self.resource_graph
         )
         self.resource_graph.software = self._stored_software(self.resource_graph)
+        self.resource_graph.node_facts = self._stored_node_facts(self.resource_graph)
         result = self.jarvis.save_resource_graph(self.resource_graph.to_dict(),
                                                  source=source, sections=sections)
         self._log_proposals(result)
@@ -439,6 +440,16 @@ class ResourceGraphManager:
             return ([dict(item) for item in section if isinstance(item, dict)]
                     if isinstance(section, list) else None)
         return fallback.software if fallback is not None else None
+
+    def _stored_node_facts(
+        self, fallback: Optional[ResourceGraph] = None
+    ) -> Optional[Dict[str, Any]]:
+        """The graph's person-confirmed ``node_facts`` (kept across rebuilds)."""
+        stored = self._stored_document()
+        if isinstance(stored, dict):
+            section = stored.get("node_facts")
+            return section if isinstance(section, dict) else None
+        return fallback.node_facts if fallback is not None else None
 
     def _stored_document(self) -> Optional[Dict[str, Any]]:
         """The stored graph (the one file JARVIS reads), or None."""
@@ -473,6 +484,8 @@ class ResourceGraphManager:
             )
         if loaded_graph.software is None:
             loaded_graph.software = self._stored_software(self.resource_graph)
+        if loaded_graph.node_facts is None:
+            loaded_graph.node_facts = self._stored_node_facts(self.resource_graph)
         try:
             result = self.jarvis.save_resource_graph(loaded_graph.to_dict(), source="rg_load")
         except Exception:

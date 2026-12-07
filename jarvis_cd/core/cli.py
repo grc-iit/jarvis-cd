@@ -1523,6 +1523,74 @@ class JarvisCLI(ArgParse):
             ]
         )
 
+        self.add_menu("rg nodefacts",
+                      msg="Per-node facts the person confirmed (clock, health, ...), "
+                          "with provenance")
+
+        self.add_cmd("rg nodefacts show", msg="Show the recorded per-node facts")
+        self.add_args(
+            [
+                {
+                    "name": "node",
+                    "msg": "Only this node (default: every node)",
+                    "type": str,
+                    "pos": True,
+                    "default": None,
+                },
+                {
+                    "name": "json",
+                    "msg": "Emit the node-facts report as JSON",
+                    "type": bool,
+                    "default": False,
+                    "prefix": "+",
+                },
+            ]
+        )
+
+        self.add_cmd("rg nodefacts set",
+                     msg="Record a person-confirmed fact about one node")
+        self.add_args(
+            [
+                {"name": "node", "msg": "The node's host name", "type": str,
+                 "pos": True, "default": None},
+                {"name": "key", "msg": "Fact name, e.g. cpu.clock_ghz or health",
+                 "type": str, "pos": True, "default": None},
+                {"name": "value",
+                 "msg": "The value as JSON (null is an explicit unknown); else text",
+                 "type": str, "pos": True, "default": None},
+                {"name": "evidence", "msg": "What shows it, verbatim (required)",
+                 "type": str, "default": None},
+                {"name": "method", "msg": "How it was measured (required)",
+                 "type": str, "default": None},
+                {"name": "measured_by", "msg": "Who measured it, e.g. an agent (required)",
+                 "type": str, "default": None},
+                {"name": "measured_at", "msg": "When it was measured (default: now)",
+                 "type": str, "default": None},
+                {"name": "recorded_by", "msg": "The person confirming (default: $USER)",
+                 "type": str, "default": None},
+                {"name": "reason", "msg": "Why it is recorded", "type": str,
+                 "default": None},
+                {"name": "json", "msg": "Emit the record as JSON", "type": bool,
+                 "default": False, "prefix": "+"},
+            ]
+        )
+
+        self.add_cmd("rg nodefacts clear", msg="Drop one recorded per-node fact")
+        self.add_args(
+            [
+                {"name": "node", "msg": "The node's host name", "type": str,
+                 "pos": True, "default": None},
+                {"name": "key", "msg": "Fact name", "type": str, "pos": True,
+                 "default": None},
+                {"name": "recorded_by", "msg": "The person clearing it (default: $USER)",
+                 "type": str, "default": None},
+                {"name": "reason", "msg": "Why it is dropped", "type": str,
+                 "default": None},
+                {"name": "json", "msg": "Emit the result as JSON", "type": bool,
+                 "default": False, "prefix": "+"},
+            ]
+        )
+
         self.add_cmd("rg nodes", msg="List nodes in resource graph")
         self.add_args([])
 
@@ -3913,6 +3981,53 @@ class JarvisCLI(ArgParse):
         if not self.kwargs.get("fact"):
             raise ValueError("rg facts forget needs a fact, e.g. net.launch")
         self._site_facts_call(lambda: forget_site_fact(self.rg_manager, self.kwargs["fact"]))
+
+    def _node_facts_call(self, action, text) -> None:
+        self._json_call(action, text, ensure=self._site_graph_context)
+
+    @staticmethod
+    def _node_fact_text(document) -> None:
+        verb = "recorded" if document["action"] == "set" else "cleared"
+        print(f"{verb} {document['key']} for {document['node']} in {document['graph']} "
+              f"({document['written']})")
+
+    def rg_nodefacts_show(self):
+        """Show the per-node facts recorded in the graph."""
+        from jarvis_cd.core import node_facts
+
+        def text(document):
+            print(f"node facts in {document['graph']} ({document['origin']})")
+            for node, facts in sorted(document["nodes"].items()):
+                for key, fact in sorted((facts or {}).items()):
+                    fact = fact if isinstance(fact, dict) else {}
+                    measured = fact.get("measured") or {}
+                    print(f"  {node} {key} = {json.dumps(fact.get('value'), default=str)} "
+                          f"(measured by {measured.get('by')} at {measured.get('at')})")
+            print(document["unknown"])
+
+        self._node_facts_call(lambda: node_facts.report(self.kwargs.get("node")), text)
+
+    def rg_nodefacts_set(self):
+        """Record one person-confirmed fact about a node."""
+        from jarvis_cd.core import node_facts
+
+        self._node_facts_call(lambda: node_facts.record(
+            self.kwargs.get("node"), self.kwargs.get("key"),
+            node_facts.parse_value(self.kwargs.get("value")),
+            evidence=self.kwargs.get("evidence"), method=self.kwargs.get("method"),
+            measured_by=self.kwargs.get("measured_by"),
+            measured_at=self.kwargs.get("measured_at"),
+            recorded_by=self.kwargs.get("recorded_by"),
+            reason=self.kwargs.get("reason")), self._node_fact_text)
+
+    def rg_nodefacts_clear(self):
+        """Drop one recorded per-node fact."""
+        from jarvis_cd.core import node_facts
+
+        self._node_facts_call(lambda: node_facts.clear(
+            self.kwargs.get("node"), self.kwargs.get("key"),
+            recorded_by=self.kwargs.get("recorded_by"),
+            reason=self.kwargs.get("reason")), self._node_fact_text)
 
     def _json_call(self, action, text, ensure=None):
         """Run ``action``; print its document as JSON (+json) or via ``text``."""
