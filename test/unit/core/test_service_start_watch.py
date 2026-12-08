@@ -11,8 +11,8 @@ from jarvis_cd.shell.core_exec import LocalExec
 from jarvis_cd.shell.exec_info import LocalExecInfo
 from jarvis_cd.util import stall
 
-needs_proc = pytest.mark.skipif(not os.path.isdir("/proc/self"),
-                                reason="activity is read from /proc")
+needs_proc = pytest.mark.skipif(stall.activity_source() is None or os.name == "nt",
+                                reason="no process activity to read, or no POSIX shell")
 
 
 class SlowService:
