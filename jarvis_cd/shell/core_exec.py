@@ -133,9 +133,10 @@ class CoreExec(ABC):
         """Wait with ``timeout`` as a stall window, not a time limit.
 
         The command runs as long as its local process tree shows output,
-        CPU time or I/O; it is stopped only after ``window`` seconds with none
-        of them (without ``/proc``, only output counts). Returns the stall
-        diagnostic, or None when the command exited by itself.
+        CPU time, I/O or page faults; it is stopped only after ``window``
+        seconds with none of them (where no activity can be read, see
+        :func:`jarvis_cd.util.stall.activity_source`, only output counts).
+        Returns the stall diagnostic, or None when the command exited by itself.
         """
         watch = _stall.ActivityWatch(process.pid)
         poll = min(_stall.POLL_SECONDS, max(0.05, window / 4))

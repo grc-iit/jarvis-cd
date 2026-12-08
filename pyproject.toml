@@ -25,6 +25,7 @@ dependencies = [
   "pandas",
   "podman-compose",
   "psij-python==0.9.11",
+  "psutil>=5.9",
   "pywin32>=311 ; sys_platform == 'win32'",
 ]
 

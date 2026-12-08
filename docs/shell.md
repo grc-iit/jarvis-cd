@@ -718,8 +718,9 @@ Exec('mkdir -p /output/dir', LocalExecInfo()).run()
 ### 7. Stall Windows (`timeout`)
 
 `timeout` is a stall window, not a time limit. The command runs as long as
-it needs while its local process tree shows output, CPU time or I/O
-(`/proc`; elsewhere only output counts). After `timeout` seconds with none
+it needs while its local process tree shows output, CPU time, I/O or page
+faults (read through psutil on every OS; see
+[spack.md](spack.md#long-commands-and-stalls)). After `timeout` seconds with none
 of them it is stopped: exit code `124`, and stderr gets `Command stalled: no
 output, CPU time or I/O for <s>s (stall window timeout=<t>s); stopped (...)`.
 There is no retry. `timeout=None` (the default) does not watch the command.

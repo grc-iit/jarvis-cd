@@ -146,11 +146,14 @@ about 4 minutes, and 20 s once the cache was warm. A compiler on a cold NFS
 mount is slow the same way. Instead of a limit, each command is watched
 (`jarvis_cd/util/stall.py`):
 
-- Activity is any output, or a change in the CPU time or I/O bytes
-  (`/proc/<pid>/stat` and `/proc/<pid>/io`) of any process in its tree.
+- Activity is any output, or a change in the CPU time, I/O bytes or page
+  faults of any process in its tree. Linux, macOS and Windows read them the
+  same way, through psutil: CPU time in 1/100 s ticks, I/O bytes (macOS
+  reports none), and page faults (major faults from `/proc/<pid>/stat` on
+  Linux). A Python without psutil reads `/proc` on Linux.
 - Every 60 s a running command reports `<command> still running (<s>s,
   attempt N; <lines> output line(s), <n> process(es), cpu <ticks> ticks,
-  io <bytes> bytes; last progress <s>s ago)`. These lines go to stderr for
+  io <bytes> bytes, <n> page faults; last progress <s>s ago)`. These lines go to stderr for
   `jarvis spack prepare` and to `install.log` during an install (stderr
   for the other commands).
 - A command with no activity for `JARVIS_STALL_SECONDS` (default 600, at
@@ -169,8 +172,8 @@ mount is slow the same way. Instead of a limit, each command is watched
   `{stalls: [{attempt, after_s, idle_s, activity, output_tail}],
   recovered: false, window_s, attempts}`.
 
-Where there is no `/proc` (macOS), output is still reported but nothing is
-ever counted as stalled.
+Only where no activity can be read (no psutil and no `/proc`), output is
+still reported but nothing is ever counted as stalled.
 
 ### The record
 

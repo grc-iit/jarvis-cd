@@ -1291,8 +1291,10 @@ activity, and logs `still waiting for ready` every 60 s with what it saw.
 Activity is any of:
 
 - output from the commands `start()` runs;
-- CPU time or I/O of the `start()` thread, or of any process started since
-  it began (so `ssh`/`mpiexec` relaying a remote service's output counts);
+- CPU time, I/O or page faults of the `start()` thread, or of any process
+  started since it began (so `ssh`/`mpiexec` relaying a remote service's
+  output counts). macOS does not name a thread's counters, so there only the
+  processes it starts count;
 - a change to the service runtime or endpoint file.
 
 Only a stall fails the start: no activity for `start_timeout` seconds. Unset
@@ -1300,7 +1302,9 @@ Only a stall fails the start: no activity for `start_timeout` seconds. Unset
 [spack.md](spack.md#long-commands-and-stalls)). A package that declares its
 own `start_timeout` default uses that instead. `0` turns the stall check off.
 The error names the window, how long it waited, and quotes the start's last
-output. Without `/proc` (macOS) nothing counts as a stall.
+output. The same activity is read on Linux, macOS and Windows (see
+[spack.md](spack.md#long-commands-and-stalls)); only where none can be read
+does nothing count as a stall.
 
 ### Services once the last step returns (`after_steps`)
 

@@ -18,7 +18,7 @@ from jarvis_cd.core.spack_install import (
 )
 from jarvis_cd.util import stall
 
-HAS_PROC = os.path.isdir("/proc/self")
+HAS_PROC = stall.activity_source() is not None and os.name != "nt"
 
 
 def _short_window():
@@ -48,7 +48,7 @@ def _stub_compiler(directory, body):
     return str(path)
 
 
-@unittest.skipUnless(HAS_PROC, "stall detection reads /proc")
+@unittest.skipUnless(HAS_PROC, "needs process activity and a POSIX host")
 class TestRunWatched(unittest.TestCase):
     def test_stalled_command_is_retried_then_refused_with_its_output(self):
         script = "import sys, time; print('indexing', flush=True); time.sleep(600)"
@@ -76,7 +76,7 @@ class TestRunWatched(unittest.TestCase):
         self.assertTrue(any("still running" in line for line in said))
 
 
-@unittest.skipUnless(HAS_PROC, "stall detection reads /proc")
+@unittest.skipUnless(HAS_PROC, "needs process activity and a POSIX host")
 class TestCompilerProbeWatch(unittest.TestCase):
     def test_busy_silent_compile_runs_past_the_window(self):
         with tempfile.TemporaryDirectory() as temp:

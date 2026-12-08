@@ -1,15 +1,21 @@
 """Stall detection for the commands JARVIS runs: no fixed time limits.
 
-A command runs while it shows activity: output, or a change in CPU time or
-I/O bytes anywhere in its process tree (read from ``/proc``). One that shows
-none for the stall window is stopped. :func:`run_watched` reports a running
+A command runs while it shows activity: output, or a change in CPU time,
+I/O bytes or page faults anywhere in its process tree. One that shows none
+for the stall window is stopped. :func:`run_watched` reports a running
 command every :data:`PROGRESS_SECONDS` and retries a stalled one visibly;
 :class:`ActivityWatch` is the same test for a caller that owns the process.
 
+The tree and its counters are read the same way on Linux, macOS and Windows,
+through psutil (:func:`activity_source`): CPU time in ticks of
+1/:data:`TICKS_PER_SECOND` s, I/O bytes (macOS has none), and page faults
+(major faults from ``/proc`` on Linux). Without psutil, Linux reads
+``/proc`` alone; with neither, only output counts, and where a caller has
+no output either, nothing is a stall.
+
 The window is ``JARVIS_STALL_SECONDS`` (``JARVIS_SPACK_STALL_SECONDS`` is
 read too, the 1.9.19 name), default :data:`DEFAULT_STALL_SECONDS`, never
-under :data:`MIN_STALL_SECONDS`. Without ``/proc`` (macOS, Windows) only
-output counts; where a caller has no output either, nothing is a stall.
+under :data:`MIN_STALL_SECONDS`.
 """
 
 from __future__ import annotations
@@ -22,7 +28,12 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    import psutil as _psutil
+except ImportError:  # psij-python brings it; a bare Python falls back to /proc
+    _psutil = None
 
 STALL_SECONDS_ENV = "JARVIS_STALL_SECONDS"
 #: the 1.9.19 name, still read when :data:`STALL_SECONDS_ENV` is unset
@@ -37,6 +48,10 @@ POLL_SECONDS = 5.0
 OUTPUT_TAIL_CHARS = 4096
 #: the returncode of a command that stalled on every attempt
 STALLED_EXIT_CODE = 124
+#: CPU time is counted in ticks of 1/TICKS_PER_SECOND s, /proc's usual USER_HZ
+TICKS_PER_SECOND = 100
+#: the counters of a process tree, any change of which is activity
+ACTIVITY_KEYS = ("cpu_ticks", "io_bytes", "page_faults")
 
 Say = Callable[..., None]
 
@@ -52,8 +67,24 @@ def stall_seconds() -> int:
     return max(value, MIN_STALL_SECONDS)
 
 
+def activity_source() -> Optional[str]:
+    """How process activity is read: ``"psutil"`` (any OS), ``"proc"`` (Linux
+    without psutil), or None (only output counts)."""
+    if _psutil is not None:
+        return "psutil"
+    if os.path.isdir("/proc/self"):
+        return "proc"
+    return None
+
+
 def process_tree(root_pid: int) -> List[int]:
-    """``root_pid`` and its live descendants (from ``/proc``)."""
+    """``root_pid`` and its live descendants."""
+    if _psutil is not None:
+        try:
+            return [root_pid] + [child.pid for child in
+                                 _psutil.Process(root_pid).children(recursive=True)]
+        except _psutil.Error:
+            return [root_pid]
     children: Dict[int, List[int]] = {}
     try:
         entries = os.listdir("/proc")
@@ -76,14 +107,16 @@ def process_tree(root_pid: int) -> List[int]:
     return tree
 
 
-def _proc_activity(base: str, children: bool = True) -> tuple:
-    """CPU ticks and I/O bytes of one ``/proc`` entry (a process or a task)."""
-    cpu = io_bytes = 0
+def _proc_activity(base: str, children: bool = True) -> Tuple[int, int, int]:
+    """CPU ticks, I/O bytes and major faults of one ``/proc`` entry (a process or a task)."""
+    cpu = io_bytes = faults = 0
     try:
         with open(f"{base}/stat", "rb") as stream:
             fields = stream.read().rsplit(b")", 1)[1].split()
+        faults += int(fields[9])
         cpu += int(fields[11]) + int(fields[12])
         if children:
+            faults += int(fields[10])
             cpu += int(fields[13]) + int(fields[14])
     except (OSError, IndexError, ValueError):
         pass
@@ -94,20 +127,80 @@ def _proc_activity(base: str, children: bool = True) -> tuple:
                     io_bytes += int(line.split()[1])
     except (OSError, IndexError, ValueError):
         pass
-    return cpu, io_bytes
+    return cpu, io_bytes, faults
+
+
+def _psutil_io_bytes(process: Any) -> int:
+    reader = getattr(process, "io_counters", None)  # not on macOS
+    if reader is None:
+        return 0
+    try:
+        counters = reader()
+    except (_psutil.Error, OSError, NotImplementedError):  # type: ignore[union-attr]
+        return 0
+    if hasattr(counters, "read_chars"):  # Linux: rchar/wchar, all read() and write()
+        return counters.read_chars + counters.write_chars
+    return counters.read_bytes + counters.write_bytes + getattr(counters, "other_bytes", 0)
+
+
+def process_activity(pid: int, children: bool = True) -> Tuple[int, int, int]:
+    """CPU ticks, I/O bytes and page faults of one process (``children``: with
+    its reaped children's CPU time and faults, where the OS keeps them)."""
+    if _psutil is None:
+        return _proc_activity(f"/proc/{pid}", children)
+    cpu = io_bytes = faults = 0
+    try:
+        process = _psutil.Process(pid)
+        with process.oneshot():
+            times = process.cpu_times()
+            seconds = times.user + times.system
+            if children:
+                seconds += getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
+            cpu = round(seconds * TICKS_PER_SECOND)
+            io_bytes = _psutil_io_bytes(process)
+            memory = process.memory_info()
+            # Windows counts every page fault, macOS its pfaults; Linux keeps faults in /proc
+            faults = int(getattr(memory, "num_page_faults", 0) or getattr(memory, "pfaults", 0))
+    except _psutil.Error:
+        pass
+    if not faults and os.path.isdir(f"/proc/{pid}"):
+        faults = _proc_activity(f"/proc/{pid}", children)[2]
+    return cpu, io_bytes, faults
+
+
+def thread_activity(thread_id: int) -> Tuple[int, int, int]:
+    """CPU ticks, I/O bytes and page faults of one thread of this process.
+
+    Linux reads all three from ``/proc``; elsewhere psutil gives CPU time of
+    a thread whose id it reports as the native id (Windows), else nothing.
+    """
+    base = f"/proc/self/task/{thread_id}"
+    if os.path.isdir(base):
+        return _proc_activity(base, children=False)
+    if _psutil is not None:
+        try:
+            for thread in _psutil.Process().threads():
+                if thread.id == thread_id:
+                    return round((thread.user_time + thread.system_time) * TICKS_PER_SECOND), 0, 0
+        except _psutil.Error:
+            pass
+    return 0, 0, 0
 
 
 def tree_activity(root_pid: int) -> Optional[Dict[str, int]]:
-    """CPU ticks and I/O bytes of the process tree, or None without ``/proc``."""
-    if not os.path.isdir("/proc/self"):
+    """CPU ticks, I/O bytes and page faults of the process tree, or None when
+    there is no way to read them (:func:`activity_source`)."""
+    if activity_source() is None:
         return None
-    cpu = io_bytes = 0
+    cpu = io_bytes = faults = 0
     pids = process_tree(root_pid)
     for pid in pids:
-        pid_cpu, pid_io = _proc_activity(f"/proc/{pid}")
+        pid_cpu, pid_io, pid_faults = process_activity(pid)
         cpu += pid_cpu
         io_bytes += pid_io
-    return {"cpu_ticks": cpu, "io_bytes": io_bytes, "processes": len(pids)}
+        faults += pid_faults
+    return {"cpu_ticks": cpu, "io_bytes": io_bytes, "page_faults": faults,
+            "processes": len(pids)}
 
 
 def stop_group(process: subprocess.Popen) -> None:
@@ -137,7 +230,8 @@ class ActivityWatch:
 
     ``sample(output_at)`` takes the time of the caller's last output line
     (``time.monotonic()``) and returns the seconds since any activity.
-    ``watched`` is False without ``/proc``: then only output counts.
+    ``watched`` is False when no activity can be read
+    (:func:`activity_source`): then only output counts.
     """
 
     def __init__(self, pid: int):
@@ -151,9 +245,8 @@ class ActivityWatch:
         if output_at is not None and output_at > self.last_active:
             self.last_active = output_at
         current = tree_activity(self.pid)
-        if current is not None and self.activity is not None and (
-                current["cpu_ticks"] != self.activity["cpu_ticks"]
-                or current["io_bytes"] != self.activity["io_bytes"]):
+        if current is not None and self.activity is not None and any(
+                current[key] != self.activity[key] for key in ACTIVITY_KEYS):
             self.last_active = now
         if current is not None:
             self.activity = current
@@ -163,7 +256,8 @@ class ActivityWatch:
         if self.activity is None:
             return ""
         return (f"{self.activity['processes']} process(es), cpu "
-                f"{self.activity['cpu_ticks']} ticks, io {self.activity['io_bytes']} bytes; ")
+                f"{self.activity['cpu_ticks']} ticks, io {self.activity['io_bytes']} bytes, "
+                f"{self.activity['page_faults']} page faults; ")
 
 
 class OutputSink:
@@ -214,21 +308,24 @@ class StartWatch:
     """When work a thread of this process does last showed activity.
 
     For a caller that waits on a thread rather than a command (a background
-    service's ``start()``). Activity is any of: the thread's own CPU time or
-    I/O, a process this process started since the watch began (appearing,
-    exiting, or using CPU time or I/O, so ``ssh``/``mpiexec`` reading a
-    remote command's output counts), an output line in ``sink``, or a change
-    to one of ``paths`` (size or mtime). Processes that existed when the
-    watch began, and this process's other threads, don't count.
-    ``watched`` is False without ``/proc``: then only output and ``paths``
-    count, and a caller should not call anything a stall.
+    service's ``start()``). Activity is any of: the thread's own CPU time,
+    I/O or page faults, a process this process started since the watch began
+    (appearing, exiting, or using CPU time, I/O or page faults, so
+    ``ssh``/``mpiexec`` reading a remote command's output counts), an output
+    line in ``sink``, or a change to one of ``paths`` (size or mtime).
+    Processes that existed when the watch began, and this process's other
+    threads, don't count. The thread's own counters are read where the OS
+    names its threads (:func:`thread_activity`); on macOS only the processes
+    it starts count. ``watched`` is False when no activity can be read
+    (:func:`activity_source`): then only output and ``paths`` count, and a
+    caller should not call anything a stall.
     """
 
     def __init__(self, sink: Optional[OutputSink] = None, paths: Iterable[str] = ()):
         self.sink = sink
         self.paths = [str(path) for path in paths if path]
         self.thread_id: Optional[int] = None
-        self.watched = os.path.isdir("/proc/self")
+        self.watched = activity_source() is not None
         self._baseline = set(process_tree(os.getpid())) if self.watched else set()
         self.started = self.last_active = time.monotonic()
         self.activity = self._read()
@@ -247,17 +344,17 @@ class StartWatch:
         reading: Dict[str, Any] = {"files": self._files()}
         if not self.watched:
             return reading
-        cpu = io_bytes = 0
+        cpu = io_bytes = faults = 0
         if self.thread_id is not None:
-            cpu, io_bytes = _proc_activity(f"/proc/self/task/{self.thread_id}",
-                                           children=False)
+            cpu, io_bytes, faults = thread_activity(self.thread_id)
         new = sorted(pid for pid in process_tree(os.getpid()) if pid not in self._baseline)
         for pid in new:
-            pid_cpu, pid_io = _proc_activity(f"/proc/{pid}")
+            pid_cpu, pid_io, pid_faults = process_activity(pid)
             cpu += pid_cpu
             io_bytes += pid_io
-        reading.update(cpu_ticks=cpu, io_bytes=io_bytes, processes=len(new),
-                       pids=tuple(new))
+            faults += pid_faults
+        reading.update(cpu_ticks=cpu, io_bytes=io_bytes, page_faults=faults,
+                       processes=len(new), pids=tuple(new))
         return reading
 
     def sample(self) -> float:
@@ -277,13 +374,14 @@ class StartWatch:
         text = f"{lines} output line(s)"
         if self.watched:
             text += (f", {self.activity['processes']} process(es), cpu "
-                     f"{self.activity['cpu_ticks']} ticks, io {self.activity['io_bytes']} bytes")
+                     f"{self.activity['cpu_ticks']} ticks, io {self.activity['io_bytes']} bytes, "
+                     f"{self.activity['page_faults']} page faults")
         return text + "; "
 
     def record(self) -> Dict[str, Any]:
         """The current activity, for a stall report."""
         return {key: value for key, value in self.activity.items()
-                if key in ("cpu_ticks", "io_bytes", "processes")}
+                if key in ACTIVITY_KEYS + ("processes",)}
 
 
 def _stderr_say(text: str, *, record: bool = True) -> None:
