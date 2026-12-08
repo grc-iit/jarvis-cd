@@ -2425,10 +2425,11 @@ class Pipeline:
                 f"{result.diagnostic or 'exit ' + str(result.return_code)}"
             )
         request["status"] = "accepted" if result.accepted else "job_ended"
-        if result.job_ended:
-            reconciled = self.get_execution(execution_id)
-            if reconciled.terminal:
-                return store.update(execution_id, metadata={"cancel_request": request})
+        # Always reconcile after issuing cancel: the job may have already
+        # finished cleanly before the scheduler signal reached it.
+        reconciled = self.get_execution(execution_id)
+        if reconciled.terminal:
+            return store.update(execution_id, metadata={"cancel_request": request})
         error = "canceled by jarvis execution cancel"
         if result.job_ended:
             error += "; the scheduler no longer had the job"
