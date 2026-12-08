@@ -408,6 +408,10 @@ def net_launch_reasons(
                 "on every node, so UCX_NET_DEVICES is not set",
                 "the run uses TCP on that network instead of RDMA: correct, but "
                 "slower." + ompi_tcp,
+                person_message=(
+                    "High-speed RDMA networking is not active on every node; "
+                    "the run will use standard TCP networking instead (correct, but slower)."
+                ),
                 port_states=states)
         if ucx_hosts:
             add("ucx_device_unusable", ADVISORY, ("data",),
@@ -418,6 +422,10 @@ def net_launch_reasons(
                 "the run uses TCP instead of RDMA: correct, but slower." + ompi_tcp
                 + " If the MPI uses a different UCX than the ucx_info checked, set "
                 f"{UCX_INFO_ENVIRONMENT} to its ucx_info and re-collect",
+                person_message=(
+                    "High-speed RDMA networking could not be verified on every node; "
+                    "the run will use standard TCP networking instead (correct, but slower)."
+                ),
                 ucx=ucx_hosts)
 
     if "data" not in override_roles and (hosts_check is None and flavour != "cray"
@@ -429,6 +437,10 @@ def net_launch_reasons(
             "each multi-node MPI launch collects the net facts on its hosts first, "
             "inside the allocation, and sets UCX_NET_DEVICES only if UCX verifies "
             "the device there; if that collection fails the device is withheld",
+            person_message=(
+                "High-speed RDMA networking will be verified on the allocated nodes "
+                "at launch; if unavailable, the run will use standard TCP networking."
+            ),
             withholds=["UCX_NET_DEVICES"], value=device, plan="collect_at_launch")
 
     control_net = by_cidr.get((control or {}).get("cidr"))

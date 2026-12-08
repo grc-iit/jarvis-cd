@@ -2551,6 +2551,17 @@ def finalize_execution(
             stopped = None
     stopped_metadata = {"stopped": stopped} if stopped else None
     said = f": {stopped['sentence']}" if stopped else ""
+    # A clean zero exit that was not stopped on request must stay completed
+    # even if a late cancel_request arrived after the job finished.
+    if return_code == 0 and not stopped:
+        return store.update(
+            validated_id,
+            state="completed",
+            terminal=True,
+            return_code=0,
+            error=None,
+            metadata=stopped_metadata,
+        )
     if canceled:
         if stopped and not stopped.get("clean"):
             error = "the stop request did not finish, then canceled by jarvis execution cancel"
@@ -2564,15 +2575,6 @@ def finalize_execution(
             terminal=True,
             return_code=return_code,
             error=error + said,
-            metadata=stopped_metadata,
-        )
-    if return_code == 0:
-        return store.update(
-            validated_id,
-            state="completed",
-            terminal=True,
-            return_code=0,
-            error=None,
             metadata=stopped_metadata,
         )
     if stop_requested:
