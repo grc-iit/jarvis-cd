@@ -155,7 +155,10 @@ These commands record their work in the execution's `metadata`:
   did not finish within `stop_timeout` seconds; exit 124) and
   `stop_reached` (the packages whose `stop()` finished), so a cancel that
   cuts the rest short still leaves the stop's end on record. `seen_lag_s`
-  is how long after the stop request was written the job saw it.
+  is how long after the stop request was written the job saw it, measured
+  on the file server's clock alone (the request file's mtime against a
+  probe the job writes beside it), never the writer's clock against the
+  job's.
   `child_reaped` is `false` when the child outlived its KILL grace (a
   process stuck in I/O on a stalled shared filesystem). When a package's
   `stop()` declared how long its application needs

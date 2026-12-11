@@ -144,13 +144,27 @@ class Entry:
             stamp = None
         return str(stamp or "at an unknown time")
 
-    def _seen_lag(self, written: str) -> Optional[float]:
-        """Seconds between the stop request's write and this job seeing it, if known."""
+    def _seen_lag(self) -> Optional[float]:
+        """Seconds between the stop request's write and this job seeing it, on one clock.
+
+        ``requested_at`` is the writer's clock (usually the login node's) and this
+        job runs on another host, so the two are never compared. Both ends are the
+        filesystem's own times instead: the request file's mtime and that of a
+        probe this job writes beside it now.
+        """
+        probe = self.work_dir / f".stop-seen-{os.getpid()}"
         try:
-            moment = datetime.fromisoformat(written.replace("Z", "+00:00"))
-        except ValueError:
+            written = self.stop_file.stat().st_mtime
+            probe.write_bytes(b"")
+            seen = probe.stat().st_mtime
+        except OSError:
             return None
-        return max(0.0, time.time() - moment.timestamp())
+        finally:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
+        return max(0.0, seen - written)
 
     def _stop_reached(self) -> List[str]:
         """The packages whose ``stop()`` finished in this execution (``stopped-packages.json``)."""
@@ -268,7 +282,7 @@ class Entry:
         happened.
         """
         written = self._stop_requested_at() if by_file else None
-        lag = self._seen_lag(written) if written else None
+        lag = self._seen_lag() if by_file else None
         reason = self._record_termination(phase="received",
                                           signal_name=signal_name or "TERM",
                                           seen_lag_s=lag)
@@ -276,7 +290,10 @@ class Entry:
             reason = "stop_request" if by_file else "scheduler"
         print(f"JARVIS: termination reason={reason}", flush=True)
         if by_file:
-            print(f"JARVIS: stop request written {written}, seen {_utc_now()}", flush=True)
+            # Two hosts' clocks: the writer's stamp and this job's, each said for itself.
+            after = f" ({lag:.1f} s after the write, on the file server's clock)" if lag is not None else ""
+            print(f"JARVIS: stop request written {written} (writer's clock), "
+                  f"seen {_utc_now()} (this job's clock){after}", flush=True)
         stop_rc: Optional[int] = None
         stop_wait: Optional[int] = None
         ended_on_its_own = False

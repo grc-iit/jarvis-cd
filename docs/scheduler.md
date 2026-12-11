@@ -624,7 +624,12 @@ which schedulers send one), the entry does this, in order:
    commits `failed` with a "could not stop the pipeline cleanly" error.
    Any stop request also writes `metadata.stopped`: how far each package's
    progress reached, whether a checkpoint artifact was reported after the
-   request, how the application ended, and one `sentence` saying so. A stop
+   job saw the request, how the application ended, and one `sentence`
+   saying so. The request's `requested_at` is its writer's clock (usually
+   the login node) and the termination times are the job's, so the
+   sentence states the request's time on its own and measures every
+   duration between two times one clock wrote ("ended on its own, 18 s
+   after the job saw the request"). A stop
    is never worded as a startup failure: a package whose `start()` raises
    after a stop request ends the run as "stopped on request", and its
    component is `cancelled`, not `failed`.
