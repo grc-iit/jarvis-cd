@@ -2303,6 +2303,8 @@ class Pipeline:
             "requested_at": datetime.now(timezone.utc)
             .isoformat()
             .replace("+00:00", "Z"),
+            # The writer's clock; the job's own times come from another host's.
+            "requested_on": socket.gethostname(),
             "provider": provider,
             "native_id": native_id,
             "from_queue": previous,
@@ -2403,6 +2405,8 @@ class Pipeline:
             "requested_at": datetime.now(timezone.utc)
             .isoformat()
             .replace("+00:00", "Z"),
+            # The writer's clock; the job's own times come from another host's.
+            "requested_on": socket.gethostname(),
             "provider": provider,
             "native_id": native_id,
             "cluster": control_cluster,
@@ -2497,6 +2501,8 @@ class Pipeline:
             "requested_at": datetime.now(timezone.utc)
             .isoformat()
             .replace("+00:00", "Z"),
+            # The writer's clock; the job's own times come from another host's.
+            "requested_on": socket.gethostname(),
             "provider": provider,
             "native_id": native_id,
             "cluster": control_cluster,

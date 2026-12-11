@@ -1033,7 +1033,7 @@ def write_stop_request(execution_root: Path) -> Path:
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return _write_atomic(
         Path(execution_root) / STOP_REQUEST_NAME,
-        json.dumps({"requested_at": stamp}) + "\n",
+        json.dumps({"requested_at": stamp, "requested_on": socket.gethostname()}) + "\n",
     )
 
 

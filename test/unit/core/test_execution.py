@@ -39,6 +39,7 @@ from jarvis_cd.core.execution import (
     direct_execution_lease,
     finalize_execution,
     prepare_direct_execution_lease,
+    record_scheduler_termination,
     validate_pipeline_id,
 )
 from jarvis_cd.core.pipeline import Pipeline, _validate_execution_cleanup_receipt
@@ -1829,6 +1830,36 @@ def test_scheduler_finalizer_keeps_a_clean_stop_on_request_completed(
     assert finalized.state == "completed"
     assert finalized.return_code == 0
     assert finalized.metadata["stopped"]["clean"] is True
+
+
+def test_a_stop_says_whose_clock_each_time_is(tmp_path: Path) -> None:
+    """Copper 31555: asked at 21:05:51 on the login node, received at 21:04:20 on the
+    compute node. Each time names its clock, and the one-clock pair is kept as written."""
+    store = ExecutionStore(tmp_path / "executions", "example")
+    store.create("scheduled", mode="scheduler", scheduler_provider="slurm")
+    store.update("scheduled", state="submitting")
+    seen = {"clock": "file_server", "written_at": "2026-12-11T21:05:52Z",
+            "seen_at": "2026-12-11T21:05:55Z", "lag_s": 3.0}
+    store.update(
+        "scheduled",
+        state="submitted",
+        submitted=True,
+        native_id="55",
+        metadata={"stop_request": {"status": "accepted", "requested_at": "2026-12-11T21:05:51Z",
+                                   "requested_on": "ares"}},
+    )
+    root = store.executions_dir / "scheduled"
+    record_scheduler_termination(root, "scheduled", phase="received", seen_lag_s=3.0,
+                                 request_seen=seen)
+    termination = store.get("scheduled").metadata["termination"]
+    assert termination["received_on"]
+    assert termination["request_seen"] == seen
+
+    finalized = finalize_execution(root, "scheduled", 0)
+
+    stopped = finalized.metadata["stopped"]
+    assert stopped["requested_on"] == "ares" and stopped["request_seen"] == seen
+    assert "asked at 2026-12-11T21:05:51Z on ares's clock" in stopped["sentence"]
 
 
 def test_scheduler_snapshot_run_and_script_finalize_the_same_record(

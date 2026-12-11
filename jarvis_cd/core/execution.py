@@ -6,6 +6,7 @@ import json
 import errno
 import os
 import re
+import socket
 import stat
 import tempfile
 from contextlib import contextmanager
@@ -2471,6 +2472,8 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
     reached = _stop_progress(store, execution_id)
     checkpoint = _stop_checkpoints(store, execution_id, seen)
     asked_at = stop.get("requested_at") or "an unknown time"
+    if stop.get("requested_at") and stop.get("requested_on"):
+        asked_at += f" on {stop['requested_on']}'s clock"
     fault = stop_fault(termination)
     if fault:
         parts = [f"Asked to stop at {asked_at}, but the stop did not finish: {fault}."]
@@ -2528,6 +2531,9 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
     return {
         "schema_version": STOPPED_SCHEMA,
         "requested_at": stop.get("requested_at"),
+        "requested_on": stop.get("requested_on"),
+        "request_seen": (dict(termination["request_seen"])
+                         if isinstance(termination.get("request_seen"), Mapping) else None),
         "stop_window": dict(window) if isinstance(window, Mapping) else None,
         "clean": fault is None,
         "fault": fault,
@@ -2650,6 +2656,7 @@ def record_scheduler_termination(
     stop_timeout: Optional[float] = None,
     stop_reached: Optional[list[str]] = None,
     seen_lag_s: Optional[float] = None,
+    request_seen: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Record a batch-shell TERM in the execution record and return its reason.
 
@@ -2672,6 +2679,13 @@ def record_scheduler_termination(
     did not finish within ``stop_timeout`` seconds) and ``stop_reached`` (the
     packages whose ``stop()`` finished). Phase ``received`` keeps
     ``seen_lag_s``: how long after the stop request was written the job saw it.
+
+    Each time says whose clock it is. A request's ``requested_at`` is its
+    writer's (``requested_on``, usually the login node) and the termination's
+    times are the job's (``received_on``, a compute node); they can be minutes
+    apart, so neither is set against the other. ``request_seen`` holds the
+    request's write and the job's sight of it both on the file server's clock
+    (``written_at``, ``seen_at``), the one pair that can be read in order.
     """
     if phase not in {"received", "stop_ended", "stopping", "stopped"}:
         raise ValueError(
@@ -2705,8 +2719,11 @@ def record_scheduler_termination(
     if phase == "received":
         termination["signal"] = signal_name or "TERM"
         termination["received_at"] = _utc_now()
+        termination["received_on"] = socket.gethostname()
         if seen_lag_s is not None:
             termination["seen_lag_s"] = round(float(seen_lag_s), 1)
+        if request_seen is not None:
+            termination["request_seen"] = dict(request_seen)
     elif phase == "stop_ended":
         termination["stop_ended_at"] = _utc_now()
         if stop_return_code is not None:

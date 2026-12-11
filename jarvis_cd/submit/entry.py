@@ -144,13 +144,14 @@ class Entry:
             stamp = None
         return str(stamp or "at an unknown time")
 
-    def _seen_lag(self) -> Optional[float]:
-        """Seconds between the stop request's write and this job seeing it, on one clock.
+    def _seen_lag(self) -> Optional[dict]:
+        """When the stop request was written and when this job saw it, on one clock.
 
         ``requested_at`` is the writer's clock (usually the login node's) and this
         job runs on another host, so the two are never compared. Both ends are the
         filesystem's own times instead: the request file's mtime and that of a
-        probe this job writes beside it now.
+        probe this job writes beside it now. Returns ``written_at``, ``seen_at``
+        and ``lag_s``, all on the file server's clock.
         """
         probe = self.work_dir / f".stop-seen-{os.getpid()}"
         try:
@@ -164,7 +165,13 @@ class Entry:
                 probe.unlink()
             except OSError:
                 pass
-        return max(0.0, seen - written)
+
+        def stamp(epoch: float) -> str:
+            return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+        seen = max(seen, written)
+        return {"clock": "file_server", "written_at": stamp(written), "seen_at": stamp(seen),
+                "lag_s": round(seen - written, 1)}
 
     def _stop_reached(self) -> List[str]:
         """The packages whose ``stop()`` finished in this execution (``stopped-packages.json``)."""
@@ -195,7 +202,8 @@ class Entry:
                             stop_timed_out: Optional[bool] = None,
                             stop_timeout: Optional[float] = None,
                             stop_reached: Optional[List[str]] = None,
-                            seen_lag_s: Optional[float] = None) -> Optional[str]:
+                            seen_lag_s: Optional[float] = None,
+                            request_seen: Optional[dict] = None) -> Optional[str]:
         if self.root is None:
             return None
         from jarvis_cd.core.execution import record_scheduler_termination
@@ -207,7 +215,8 @@ class Entry:
                 child_ended=child_ended, child_return_code=child_return_code,
                 stop_wait=stop_wait, stop_window=stop_window,
                 stop_timed_out=stop_timed_out, stop_timeout=stop_timeout,
-                stop_reached=stop_reached, seen_lag_s=seen_lag_s)
+                stop_reached=stop_reached, seen_lag_s=seen_lag_s,
+                request_seen=request_seen)
         except Exception as exc:
             print(f"JARVIS: could not record termination: {exc}", file=sys.stderr)
             return None
@@ -282,10 +291,11 @@ class Entry:
         happened.
         """
         written = self._stop_requested_at() if by_file else None
-        lag = self._seen_lag() if by_file else None
+        seen = self._seen_lag() if by_file else None
+        lag = seen["lag_s"] if seen else None
         reason = self._record_termination(phase="received",
                                           signal_name=signal_name or "TERM",
-                                          seen_lag_s=lag)
+                                          seen_lag_s=lag, request_seen=seen)
         if reason is None:
             reason = "stop_request" if by_file else "scheduler"
         print(f"JARVIS: termination reason={reason}", flush=True)

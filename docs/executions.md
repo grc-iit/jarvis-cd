@@ -158,7 +158,13 @@ These commands record their work in the execution's `metadata`:
   is how long after the stop request was written the job saw it, measured
   on the file server's clock alone (the request file's mtime against a
   probe the job writes beside it), never the writer's clock against the
-  job's.
+  job's. `request_seen` keeps that pair itself, `{clock: file_server,
+  written_at, seen_at, lag_s}`, the one place the request and its sight
+  share a clock. Every other time names its clock's host: a request's
+  `requested_at` is `requested_on`'s (usually the login node) and the
+  termination's times are `received_on`'s (the job's node). The two hosts'
+  clocks can be minutes apart, so a request can read as written after the
+  job received it; nothing compares them.
   `child_reaped` is `false` when the child outlived its KILL grace (a
   process stuck in I/O on a stalled shared filesystem). When a package's
   `stop()` declared how long its application needs
@@ -168,7 +174,8 @@ These commands record their work in the execution's `metadata`:
   arrives while a stop is under way keeps `reason: stop_request` and sets
   `cancelled_during_stop: true`.
 - `stopped` (`jarvis.execution.stopped.v1`): written at finalization for any
-  stop request. It holds `requested_at`, `stop_window`, `clean` (false when
+  stop request. It holds `requested_at` with `requested_on` and
+  `request_seen` (as in `termination`), `stop_window`, `clean` (false when
   `ppl stop` timed out or exited nonzero), `fault` (that cause in one clause,
   else null), `ended`
   (`on_its_own`, `after_term`, `after_kill` or `cancelled`), `progress`
