@@ -73,12 +73,14 @@ def account_facts() -> Dict[str, Any]:
 
 def mpi_facts(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Spack MPI candidates (light ``spack find``), launchers, PATH mpiexec."""
+    from jarvis_cd.core.spack_facts_cache import cache_get, cache_put, inspect_spack_state
     from jarvis_cd.core.spack_install import (
         InstallContext,
         SpackPlanner,
+        _resolved_spack_root,
+        discover_site_spacks,
         spack_missing_issue,
         spack_unavailable_reason,
-        discover_site_spacks,
     )
 
     from jarvis_cd.shell.exec_info import ExecType
@@ -98,22 +100,31 @@ def mpi_facts(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
         issues.append(issue)
         return document
     document["spack_available"] = True
-    with tempfile.TemporaryDirectory(prefix="jarvis-sched-info-") as scratch:
-        context = InstallContext(install_dir=Path(scratch), mode="check",
-                                 decisions_path=Path(scratch) / "decisions.yaml")
-        try:
-            candidates = SpackPlanner(context).mpi_candidates()
-        except RuntimeError as error:
-            document["spack_error"] = str(error)[:1024]
-            return document
-    document["spack_candidates"] = [
-        {key: candidate.get(key) for key in
-         ("id", "key", "name", "version", "constraint", "aliases", "prefix", "hashes",
-          "external_hashes", "modules", "source")}
-        for candidate in candidates
-    ]
-    document["choice_needed"] = len(candidates) > 1
-    if len(candidates) > 1:
+    root = _resolved_spack_root()
+    fingerprint = inspect_spack_state(root)[0] if root is not None else None
+    hit, cached = cache_get("mpi_candidates", root, fingerprint) if root is not None else (False, None)
+    if hit and isinstance(cached, list):
+        serialized = cached
+    else:
+        with tempfile.TemporaryDirectory(prefix="jarvis-sched-info-") as scratch:
+            context = InstallContext(install_dir=Path(scratch), mode="check",
+                                     decisions_path=Path(scratch) / "decisions.yaml")
+            try:
+                candidates = SpackPlanner(context).mpi_candidates()
+            except RuntimeError as error:
+                document["spack_error"] = str(error)[:1024]
+                return document
+        serialized = [
+            {key: candidate.get(key) for key in
+             ("id", "key", "name", "version", "constraint", "aliases", "prefix", "hashes",
+              "external_hashes", "modules", "source")}
+            for candidate in candidates
+        ]
+        if root is not None:
+            cache_put("mpi_candidates", root, fingerprint, serialized)
+    document["spack_candidates"] = serialized
+    document["choice_needed"] = len(serialized) > 1
+    if len(serialized) > 1:
         document["note"] = ("several MPIs: an install asks ambiguous_provider unless "
                             "a package or answer pins one")
     return document
@@ -155,15 +166,15 @@ def build_spacks(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool = True,
+               include_installed: bool = True, scheduler_only: bool = False,
                extra_issues: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     from jarvis_cd.core.issues import make_jarvis_issue
     from jarvis_cd.core.queues import QUEUE_READERS
     from jarvis_cd.core.scheduler import SUPPORTED_SCHEDULERS as _SCHEDULERS
-    from jarvis_cd.core.site_installed import site_installed
-    from jarvis_cd.core.spack_install import discover_site_spacks
+    from jarvis_cd.core.spack_install import current_allocation
 
     issues: List[Dict[str, Any]] = list(extra_issues or [])
-    build = build_spacks(issues)
+    build = [] if scheduler_only else build_spacks(issues)
     chosen = (provider or "").strip().lower() or detect_provider()
     document: Dict[str, Any] = {
         "schema_version": SCHED_INFO_SCHEMA,
@@ -172,13 +183,10 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
         "provider": chosen,
         "providers_supported": sorted(_SCHEDULERS),
         "providers_queues_readable": sorted(set(_SCHEDULERS) | set(QUEUE_READERS)),
-        "in_allocation": None,
+        "in_allocation": current_allocation(),
         "partitions": [],
         "account": account_facts(),
     }
-    from jarvis_cd.core.spack_install import current_allocation
-
-    document["in_allocation"] = current_allocation()
     if chosen is None:
         issues.append(make_jarvis_issue(
             kind="scheduler_missing", subject="scheduler",
@@ -191,6 +199,8 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
             identity={"provider": chosen}, field="--provider",
             details={"supported": sorted(_SCHEDULERS),
                      "queues_readable": sorted(QUEUE_READERS)}))
+    elif chosen == "local":
+        document["partitions"] = []
     else:
         if chosen not in _SCHEDULERS:
             issues.append(make_jarvis_issue(
@@ -219,9 +229,16 @@ def sched_info(jarvis: Any, provider: Optional[str] = None, *, include_mpi: bool
                 message=(f"{command} failed; the node keys each partition lists in "
                          f"nodes_unknown were not read: {node_error.get('output') or ''}").strip(),
                 identity={"provider": chosen, "command": command}, details=node_error))
+    if scheduler_only:
+        document["issues"] = issues
+        return document
     if include_mpi:
         document["mpi"] = mpi_facts(issues)
-    document["installed"] = site_installed(discover_site_spacks(), build, issues)
+    if include_installed:
+        from jarvis_cd.core.site_installed import site_installed
+        from jarvis_cd.core.spack_install import discover_site_spacks
+
+        document["installed"] = site_installed(discover_site_spacks(), build, issues)
     try:
         from jarvis_cd.core.resource_graph import ResourceGraphManager
 

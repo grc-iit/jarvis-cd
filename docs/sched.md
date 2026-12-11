@@ -8,12 +8,13 @@ A caller such as relay reads it instead of running `sinfo`, `scontrol` and
 
 | Command | Purpose |
 |---------|---------|
-| `jarvis sched info [--provider P] [+no_mpi] [+json]` | One `jarvis.sched-info.v1` document |
+| `jarvis sched info [--provider P] [+no_mpi] [+scheduler_only] [+json]` | One `jarvis.sched-info.v1` document |
 
 ## `jarvis sched info`
 
 ```bash
 jarvis sched info +json
+jarvis sched info +scheduler_only +json
 jarvis sched info --provider slurm +no_mpi +json
 ```
 
@@ -21,15 +22,21 @@ jarvis sched info --provider slurm +no_mpi +json
 |--------|---------|
 | `--provider` | The scheduler provider. The default is the first client found on `PATH`: `sbatch` (slurm), `qsub` (pbs), `bsub` (lsf), `flux` (flux) |
 | `+no_mpi` | Skip the MPI discovery (`spack find`) |
+| `+scheduler_only` | Return only reach (`host`, `observed_at`, `in_allocation`), scheduler (`provider`, `providers_supported`, `providers_queues_readable`, `account`), `partitions`, and `issues` — without any Spack, module-system, resource-graph, or site-skill work. Works the same way for every supported scheduler (`slurm`, `pbs`, `lsf`, `flux`, `cobalt`, `local`). |
 | `+json` | Print the document as one JSON line |
 
 It runs only light, short reads, so it is safe on a login node: on Slurm
 `sinfo` and `scontrol show partition -o`; on PBS `qstat -Qf`, `qstat -Bf` and
 `pbsnodes -a` (`-F json` first); on LSF `bqueues -l`, `bparams`, `bhosts -w`,
 `lshosts -w` and `lshosts -gpu -w`; on Flux `flux queue list`,
-`flux resource list` and `flux resource R`. It also runs
-`spack find` (once kept to the MPI providers, then once per Spack root for
-`installed`) and `spack config get packages`, reads the module system's
+`flux resource list` and `flux resource R`. Full `sched info` also reads
+Spack MPI candidates and installed specs, caching them in
+`<site home>/spack-facts-cache.json` keyed on a SHA-256 fingerprint of the
+Spack checkout pin, active config scopes, Spack environment variables, and
+`.spack-db/index_verifier` + `index.json` (including upstreams) so repeat
+calls avoid Spack's cold start while any DB, config, or pin change
+invalidates the cache automatically (unverifiable configs bypass the cache
+and run Spack live). It also reads the module system's
 record (Lmod's spider record, else Environment Modules' `module -t avail`),
 plus file reads of the resource graph and the
 site skills. It never submits, concretizes or builds. A missing piece

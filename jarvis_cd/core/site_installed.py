@@ -41,6 +41,12 @@ def spack_specs(item: Mapping[str, Any], builds_with: bool,
                 issues: List[Dict[str, Any]]) -> Dict[str, Any]:
     """One Spack's installed specs, read as site copies read that Spack."""
     from jarvis_cd.core.site_copies import _run_spack
+    from jarvis_cd.core.spack_facts_cache import (
+        cache_get,
+        cache_put,
+        explicit_hashes_from_db,
+        inspect_spack_state,
+    )
 
     root = str(item["root"])
     executable = str(item.get("executable") or Path(root) / "bin" / "spack")
@@ -49,14 +55,21 @@ def spack_specs(item: Mapping[str, Any], builds_with: bool,
         "builds_with": builds_with, "command": f"spack find --format '{_FORMAT}'",
         "specs": [],
     }
+    fingerprint, trees = inspect_spack_state(root)
+    hit, cached = cache_get("spack_specs", root, fingerprint)
+    if hit and isinstance(cached, list):
+        entry["specs"] = cached
+        return entry
     rc, output = _run_spack(executable, ["find", "--format", _FORMAT], root)
     if rc != 0:
         entry["error"] = {"exit_code": rc, "output": output.strip()[-1024:]}
         _unreadable(issues, "spack", {"root": root},
                     f"`spack find` of {root} failed (exit {rc})", entry["error"])
         return entry
-    rc, explicit = _run_spack(executable, ["find", "-x", "--format", "{hash}"], root)
-    roots = set(explicit.split()) if rc == 0 else None
+    roots = explicit_hashes_from_db(trees) if trees is not None else None
+    if roots is None:
+        rc_explicit, explicit = _run_spack(executable, ["find", "-x", "--format", "{hash}"], root)
+        roots = set(explicit.split()) if rc_explicit == 0 else None
     for line in output.splitlines():
         parts = line.rstrip("\n").split("\t")
         if len(parts) != len(_FIELDS) or not re.fullmatch(r"[a-z0-9]{32}", parts[0]):
@@ -64,6 +77,8 @@ def spack_specs(item: Mapping[str, Any], builds_with: bool,
         spec: Dict[str, Any] = dict(zip(_FIELDS, (part.strip() for part in parts)))
         spec["explicit"] = None if roots is None else spec["hash"] in roots
         entry["specs"].append(spec)
+    if roots is not None:
+        cache_put("spack_specs", root, fingerprint, entry["specs"])
     return entry
 
 

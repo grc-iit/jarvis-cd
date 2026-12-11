@@ -3339,6 +3339,8 @@ class SpackPlanner:
         packages = document.get("packages", document) if isinstance(document, dict) else {}
         if not isinstance(packages, dict):
             return []
+        if not any(isinstance(v, dict) and v.get("externals") for v in packages.values()):
+            return []
         extra: List[Dict[str, Any]] = []
         for provider in sorted(self.mpi_names()):
             settings = packages.get(provider)
