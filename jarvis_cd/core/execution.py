@@ -2424,8 +2424,13 @@ def _stop_progress(store: "ExecutionStore", execution_id: str) -> list[dict[str,
 
 
 def _stop_checkpoints(store: "ExecutionStore", execution_id: str,
-                      requested: Optional[float]) -> dict[str, Any]:
-    """What the packages reported as checkpoints, and whether one came after the stop."""
+                      seen: Optional[float]) -> dict[str, Any]:
+    """What the packages reported as checkpoints, and whether one came after the stop.
+
+    ``seen`` is when the job saw the request (``termination.received_at``), on the
+    job's clock like the checkpoints' own times; the request's ``requested_at`` is
+    the writer's clock and is never compared with them.
+    """
     try:
         artifacts = store.artifacts(execution_id).artifacts
     except Exception:
@@ -2439,7 +2444,7 @@ def _stop_checkpoints(store: "ExecutionStore", execution_id: str,
     last = checkpoints[-1]
     return {
         "reported": True,
-        "after_request": bool(requested is not None and last.observed_at_epoch >= requested),
+        "after_request": (None if seen is None else last.observed_at_epoch >= seen),
         "last": {
             "package_id": last.package_id,
             "logical_name": last.logical_name,
@@ -2452,13 +2457,19 @@ def _stop_checkpoints(store: "ExecutionStore", execution_id: str,
 def stop_summary(store: "ExecutionStore", execution_id: str,
                  metadata: Mapping[str, Any], *, canceled: bool) -> dict[str, Any]:
     """``metadata.stopped``: a stop someone asked for, how far the application got, and
-    whether it wrote a checkpoint after the request, in one ``sentence``."""
+    whether it wrote a checkpoint after the request, in one ``sentence``.
+
+    The request's ``requested_at`` is the writer's clock (usually the login node)
+    and the termination times are the job's (a compute node), so the sentence
+    never sets one against the other: the request's time is said on its own, and
+    every duration is measured between two times the same clock wrote.
+    """
     stop = cast(Mapping[str, Any], metadata.get("stop_request") or {})
     termination = cast(Mapping[str, Any], metadata.get("termination") or {})
-    requested = _epoch(stop.get("requested_at"))
+    seen = _epoch(termination.get("received_at"))
     window = termination.get("stop_window")
     reached = _stop_progress(store, execution_id)
-    checkpoint = _stop_checkpoints(store, execution_id, requested)
+    checkpoint = _stop_checkpoints(store, execution_id, seen)
     asked_at = stop.get("requested_at") or "an unknown time"
     fault = stop_fault(termination)
     if fault:
@@ -2472,14 +2483,22 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
         named = []
         for package_id, declared in sorted((window.get("packages") or {}).items()):
             why = f": {declared.get('reason')}" if declared.get("reason") else ""
-            named.append(f"{declared.get('until')} ({package_id}{why})")
-        parts.append("It said it would end by " + "; ".join(named) + ".")
+            within = declared.get("within_s")
+            if isinstance(within, (int, float)) and not isinstance(within, bool):
+                named.append(f"{package_id} within {_number(round(within, 1))} s{why}")
+            else:
+                named.append(f"{package_id}{why}")
+        parts.append("It said it would end after its stop: " + "; ".join(named) + ".")
     ended = termination.get("child_ended")
     if termination.get("cancelled_during_stop") or (canceled and ended != "on_its_own"):
         parts.append("It was cancelled before it ended on its own.")
     elif ended == "on_its_own":
-        at = termination.get("stopped_at")
-        parts.append("It ended on its own" + (f" by {at}." if at else "."))
+        stopped_at = _epoch(termination.get("stopped_at"))
+        took = (stopped_at - seen if stopped_at is not None and seen is not None
+                and stopped_at >= seen else None)
+        parts.append("It ended on its own" + (
+            f", {_number(round(took))} s after the job saw the request." if took is not None
+            else "."))
     elif ended in ("after_term", "after_kill"):
         parts.append("It did not end in time; JARVIS "
                      + ("signalled it." if ended == "after_term" else "killed it."))
@@ -2499,10 +2518,13 @@ def stop_summary(store: "ExecutionStore", execution_id: str,
         last = checkpoint["last"]
         where = last.get("location") or last.get("logical_name")
         if checkpoint.get("after_request"):
-            parts.append(f"It wrote a checkpoint after the request: {where} at {last['at']}.")
+            parts.append(f"It wrote a checkpoint after it saw the request: {where} at "
+                         f"{last['at']}.")
+        elif checkpoint.get("after_request") is False:
+            parts.append(f"It wrote no checkpoint after it saw the request; the last is "
+                         f"{where} at {last['at']}.")
         else:
-            parts.append(f"It wrote no checkpoint after the request; the last is {where} "
-                         f"at {last['at']}.")
+            parts.append(f"Its last checkpoint is {where} at {last['at']}.")
     return {
         "schema_version": STOPPED_SCHEMA,
         "requested_at": stop.get("requested_at"),
