@@ -2599,6 +2599,17 @@ def finalize_execution(
             error=error + said,
             metadata=stopped_metadata,
         )
+    # A stop on request that ended the pipeline with exit 0 is a clean end:
+    # the scheduler sees the same normal exit, and metadata.stopped says why.
+    if return_code == 0:
+        return store.update(
+            validated_id,
+            state="completed",
+            terminal=True,
+            return_code=0,
+            error=None,
+            metadata=stopped_metadata,
+        )
     if stop_requested:
         return store.update(
             validated_id,

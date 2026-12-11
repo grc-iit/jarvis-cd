@@ -1801,6 +1801,36 @@ def test_scheduler_finalizer_covers_failures_before_pipeline_run(
     assert finalized.error == "scheduler script exited with status 7"
 
 
+def test_scheduler_finalizer_keeps_a_clean_stop_on_request_completed(
+    tmp_path: Path,
+) -> None:
+    """A stop on request that ends with exit 0 is a clean end, not a failed record."""
+    store = ExecutionStore(tmp_path / "executions", "example")
+    store.create("scheduled", mode="scheduler", scheduler_provider="slurm")
+    store.update("scheduled", state="submitting")
+    store.update(
+        "scheduled",
+        state="submitted",
+        submitted=True,
+        native_id="55",
+        metadata={
+            "stop_request": {"status": "accepted", "requested_at": "2026-12-11T21:05:51Z"},
+            "termination": {
+                "reason": "stop_request",
+                "stop_return_code": 0,
+                "child_ended": "on_its_own",
+                "child_return_code": 0,
+            },
+        },
+    )
+
+    finalized = finalize_execution(store.executions_dir / "scheduled", "scheduled", 0)
+
+    assert finalized.state == "completed"
+    assert finalized.return_code == 0
+    assert finalized.metadata["stopped"]["clean"] is True
+
+
 def test_scheduler_snapshot_run_and_script_finalize_the_same_record(
     tmp_path: Path,
 ) -> None:
