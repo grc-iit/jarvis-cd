@@ -674,3 +674,99 @@ def test_queue_facts_counts_startable_nodes_when_the_job_excludes_none():
     assert entry["startable_node_list"] == ["n1", "n3"]
     assert entry["planned_nodes"] == ["n2"] and entry["excluded_nodes"] == []
     assert entry["fits"] is True
+
+
+def test_sched_info_scheduler_only_skips_spack_and_handles_local():
+    from jarvis_cd.core.sched_info import sched_info
+
+    jarvis = SimpleNamespace(resource_graph_file=None, resource_graph_is_site=False)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("scheduler_only must not invoke Spack or site_installed")
+
+    with patch("jarvis_cd.core.sched_info.build_spacks", side_effect=fail), \
+            patch("jarvis_cd.core.sched_info.mpi_facts", side_effect=fail), \
+            patch("jarvis_cd.core.site_installed.site_installed", side_effect=fail):
+        doc_local = sched_info(jarvis, "local", scheduler_only=True)
+        assert doc_local["schema_version"] == "jarvis.sched-info.v1"
+        assert doc_local["provider"] == "local"
+        assert doc_local["partitions"] == []
+        assert "mpi" not in doc_local and "installed" not in doc_local
+        assert "net" not in doc_local and "cpu_topology" not in doc_local
+        assert doc_local["issues"] == []
+
+        def query(argv):
+            outputs = {
+                "qstat -Qf": PBS_POLARIS_RECONSTRUCTED,
+                "qstat -Bf": PBS_SERVER,
+                "pbsnodes -a": PBSNODES_RECONSTRUCTED,
+            }
+            result = outputs.get(argv[0] + " " + argv[1])
+            if result is None:
+                return None, f"{argv[0]} query failed: not found"
+            return SimpleNamespace(returncode=0, stdout=result, stderr=""), None
+
+        with patch("jarvis_cd.core.queues.run_query", side_effect=query):
+            doc_pbs = sched_info(jarvis, "pbs", scheduler_only=True)
+        assert [entry["partition"] for entry in doc_pbs["partitions"]] == ["debug", "prod"]
+        assert "mpi" not in doc_pbs and "installed" not in doc_pbs
+        assert doc_pbs["issues"] == []
+
+
+def test_spack_facts_cache_fingerprint_invalidates_on_db_and_config_changes(tmp_path, monkeypatch):
+    from jarvis_cd.core import spack_facts_cache
+
+    spack_root = tmp_path / "spack"
+    (spack_root / "bin").mkdir(parents=True)
+    (spack_root / "bin" / "spack").write_text("#!/bin/sh\n", encoding="utf-8")
+    db_dir = spack_root / "opt" / "spack" / ".spack-db"
+    db_dir.mkdir(parents=True)
+    verifier = db_dir / "index_verifier"
+    verifier.write_text("uuid-1", encoding="utf-8")
+    index = db_dir / "index.json"
+    index.write_text(json.dumps({
+        "database": {
+            "installs": {
+                "a" * 32: {"installed": True, "explicit": True},
+                "b" * 32: {"installed": True, "explicit": False},
+            }
+        }
+    }), encoding="utf-8")
+    user_cfg = tmp_path / "user-spack"
+    user_cfg.mkdir()
+    site_home = tmp_path / "site-home"
+    monkeypatch.setenv("JARVIS_SITE_HOME", str(site_home))
+    env = {
+        "SPACK_DISABLE_LOCAL_CONFIG": "",
+        "SPACK_USER_CONFIG_PATH": str(user_cfg),
+        "SPACK_SYSTEM_CONFIG_PATH": str(tmp_path / "sys-spack"),
+        "SPACK_ENV": "",
+    }
+
+    fp1, trees = spack_facts_cache.inspect_spack_state(spack_root, env=env)
+    assert fp1 is not None and trees is not None
+    assert spack_facts_cache.explicit_hashes_from_db(trees) == {"a" * 32}
+
+    spack_facts_cache.cache_put("spack_specs", spack_root, fp1, [{"hash": "a" * 32}])
+    hit, value = spack_facts_cache.cache_get("spack_specs", spack_root, fp1)
+    assert hit is True and value == [{"hash": "a" * 32}]
+
+    # DB mutation changes fingerprint -> cache miss
+    verifier.write_text("uuid-2", encoding="utf-8")
+    fp2, _ = spack_facts_cache.inspect_spack_state(spack_root, env=env)
+    assert fp2 is not None and fp2 != fp1
+    assert spack_facts_cache.cache_get("spack_specs", spack_root, fp2) == (False, None)
+
+    # Config mutation changes fingerprint
+    (user_cfg / "packages.yaml").write_text("packages: {}\n", encoding="utf-8")
+    fp3, _ = spack_facts_cache.inspect_spack_state(spack_root, env=env)
+    assert fp3 is not None and fp3 != fp2
+
+    # Unresolvable install_tree variable -> unverifiable (None), never guessed
+    (user_cfg / "config.yaml").write_text(
+        "config:\n  install_tree:\n    root: $UNKNOWN_VAR/opt/spack\n",
+        encoding="utf-8",
+    )
+    fp4, trees4 = spack_facts_cache.inspect_spack_state(spack_root, env=env)
+    assert fp4 is None and trees4 is None
+

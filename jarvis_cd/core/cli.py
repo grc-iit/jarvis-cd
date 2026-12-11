@@ -1817,6 +1817,13 @@ class JarvisCLI(ArgParse):
                     "prefix": "+",
                 },
                 {
+                    "name": "scheduler_only",
+                    "msg": "Return only reach, scheduler, account and partition/queue facts (no Spack, modules or graph reads)",
+                    "type": bool,
+                    "default": False,
+                    "prefix": "+",
+                },
+                {
                     "name": "json",
                     "msg": "Emit jarvis.sched-info.v1 as JSON",
                     "type": bool,
@@ -4133,34 +4140,37 @@ class JarvisCLI(ArgParse):
                       f"gpus/node={node('gpus_per_node')} "
                       f"max_time={part.get('max_time')} "
                       f"nodes={limit('min_nodes')}-{limit('max_nodes')}")
-            topology = document.get("cpu_topology") or {}
-            if topology.get("source"):
-                print(f"  cpu: {topology.get('physical_cores_per_node')} cores/node, "
-                      f"{topology.get('threads_per_core')} threads/core "
-                      f"(resource graph {topology.get('graph')})")
-            else:
-                print(f"  cpu: unknown: {topology.get('unknown')}")
-                for seen in (topology.get("scheduler_reports") or {}).get("partitions") or []:
-                    print(f"    scheduler reports (unconfirmed) {seen['partition']}: "
-                          f"{seen.get('physical_cores_per_node')} cores/node, "
-                          f"{seen.get('threads_per_core')} threads/core")
-                if topology.get("proposal"):
-                    print(f"    proposed as the graph's cpu ({topology['proposal']}): "
-                          "check it with jarvis rg proposals, then jarvis rg confirm cpu")
+            if "cpu_topology" in document:
+                topology = document.get("cpu_topology") or {}
+                if topology.get("source"):
+                    print(f"  cpu: {topology.get('physical_cores_per_node')} cores/node, "
+                          f"{topology.get('threads_per_core')} threads/core "
+                          f"(resource graph {topology.get('graph')})")
+                else:
+                    print(f"  cpu: unknown: {topology.get('unknown')}")
+                    for seen in (topology.get("scheduler_reports") or {}).get("partitions") or []:
+                        print(f"    scheduler reports (unconfirmed) {seen['partition']}: "
+                              f"{seen.get('physical_cores_per_node')} cores/node, "
+                              f"{seen.get('threads_per_core')} threads/core")
+                    if topology.get("proposal"):
+                        print(f"    proposed as the graph's cpu ({topology['proposal']}): "
+                              "check it with jarvis rg proposals, then jarvis rg confirm cpu")
             mpi = document.get("mpi") or {}
             for candidate in mpi.get("spack_candidates") or []:
                 print(f"  mpi: {candidate['id']} {candidate['constraint']} {candidate['prefix']}")
-            installed = document.get("installed") or {}
-            for spack in installed.get("spack") or []:
-                print(f"  installed: {spack['spec_count']} spec(s) in Spack {spack['root']}"
-                      + (" (JARVIS builds with it)" if spack["builds_with"] else ""))
-            modules = installed.get("modules") or {}
-            print(f"  installed: {modules.get('module_count') or 0} module(s) "
-                  f"({modules.get('system') or 'no module system'})")
-            if installed.get("file"):
-                print(f"  installed: listed in {installed['file']}")
-            data = ((document.get("net") or {}).get("effective") or {}).get("data") or {}
-            print(f"  net data: {data.get('cidr')} iface={data.get('interface')}")
+            if "installed" in document:
+                installed = document.get("installed") or {}
+                for spack in installed.get("spack") or []:
+                    print(f"  installed: {spack['spec_count']} spec(s) in Spack {spack['root']}"
+                          + (" (JARVIS builds with it)" if spack["builds_with"] else ""))
+                modules = installed.get("modules") or {}
+                print(f"  installed: {modules.get('module_count') or 0} module(s) "
+                      f"({modules.get('system') or 'no module system'})")
+                if installed.get("file"):
+                    print(f"  installed: listed in {installed['file']}")
+            if "net" in document:
+                data = ((document.get("net") or {}).get("effective") or {}).get("data") or {}
+                print(f"  net data: {data.get('cidr')} iface={data.get('interface')}")
             for skill in document.get("site_skills") or []:
                 print(f"  skill: {skill['name']} {skill.get('description') or ''}")
             for issue in document["issues"]:
@@ -4169,6 +4179,7 @@ class JarvisCLI(ArgParse):
         self._json_call(
             lambda: sched_info(self.jarvis, self.kwargs.get("provider"),
                                include_mpi=not self.kwargs.get("no_mpi"),
+                               scheduler_only=bool(self.kwargs.get("scheduler_only")),
                                extra_issues=self._root_issues()),
             text,
             ensure=lambda: self._ensure_site_context(needs_graph=False),
