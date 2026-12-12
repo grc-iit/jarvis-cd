@@ -191,28 +191,44 @@ def cores_plan(provider: str, spec: Mapping[str, Any], nodes: Optional[int]) -> 
     cpus_per_task = _int(spec.get("cpus_per_task")) or 1
     per_core = _int(topology.get("threads_per_core"))
     cores = _int(topology.get("physical_cores_per_node"))
-    cores_per_rank = None
-    if request.get("ntasks_per_core") == 1 and per_core:
-        cores_per_rank = math.ceil(cpus_per_task / per_core)
-    claimed = (ranks_per_node * cores_per_rank
-               if ranks_per_node and cores_per_rank else None)
+    ntasks_per_core = request.get("ntasks_per_core")
+    tasks_per_core = (ntasks_per_core if isinstance(ntasks_per_core, int)
+                      and not isinstance(ntasks_per_core, bool)
+                      and ntasks_per_core > 0 else None)
+    cores_per_rank: Optional[int] = None
+    ranks_per_core: Optional[int] = None
+    claimed: Optional[int] = None
+    if tasks_per_core is not None and per_core:
+        effective = min(tasks_per_core, per_core // cpus_per_task)
+        if effective >= 2:
+            ranks_per_core = effective
+            claimed = math.ceil(ranks_per_node / ranks_per_core) if ranks_per_node else None
+        else:
+            cores_per_rank = math.ceil(cpus_per_task / per_core)
+            claimed = ranks_per_node * cores_per_rank if ranks_per_node else None
     fits = claimed <= cores if claimed is not None and cores else None
     if claimed is not None and cores:
-        meaning = (f"each rank claims {cores_per_rank} whole core(s): {ranks_per_node} "
+        if ranks_per_core is not None:
+            lead = f"up to {ranks_per_core} ranks share a core"
+        else:
+            lead = f"each rank claims {cores_per_rank} whole core(s)"
+        meaning = (f"{lead}: {ranks_per_node} "
                    f"ranks per node claim {claimed} of the {cores} physical cores "
                    f"({per_core} hardware thread(s) per core) on {_partition_said(topology)}")
         if fits is False:
             meaning += "; Slurm refuses the submit (too few cores per node)"
         elif not spec.get("exclusive") and claimed < cores:
             meaning += "; other jobs may use the remaining cores (exclusive is not set)"
-    elif request["source"] == "jarvis":
-        meaning = ("each rank claims a whole core (--ntasks-per-core=1); the topology is "
+    elif tasks_per_core is not None and (not per_core or not cores):
+        lead = ("each rank claims a whole core" if tasks_per_core == 1
+                else f"up to {tasks_per_core} ranks share a core")
+        meaning = (f"{lead} (--ntasks-per-core={tasks_per_core}); the topology is "
                    f"unknown: {topology.get('unknown') or 'no reason given'}")
-    elif request["source"] == "unset":
+    elif request["source"] == "unset" or (tasks_per_core is not None and not ranks_per_node):
         meaning = "no rank request; Slurm's default task per node"
     else:
-        meaning = (f"per-core mapping set by the person ({request['key']}); JARVIS adds "
-                   "no --ntasks-per-core")
+        meaning = (f"per-core mapping set in the job request ({request['key']}); "
+                   "JARVIS adds no --ntasks-per-core and cannot work out the cores")
     return {
         "schema_version": "jarvis.submit-cores.v1",
         **topology,

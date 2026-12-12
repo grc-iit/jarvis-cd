@@ -1415,8 +1415,8 @@ A Slurm run's plan (`ppl submit +plan`) carries `cores`
 | `sockets_per_node`, `cores_per_socket`, `threads_per_core`, `physical_cores_per_node`, `cpus_per_node`, `heterogeneous` | that topology: the graph's smallest node |
 | `unknown`, `scheduler_reports` | why the topology is unknown, and the scheduler's configuration for the partition (`confirmed: false`): evidence to confirm into the graph, never used for sizing |
 | `ranks_per_node`, `cpus_per_task` | the request |
-| `ntasks_per_core`, `ntasks_per_core_source` | `1` from `jarvis`, the person's value from `pipeline.scheduler` (or `.sbatch_args`), or `unset` when no ranks are requested |
-| `cores_per_rank`, `cores_claimed_per_node`, `fits` | whole cores per rank, per node, and whether they fit the partition's cores (`null` when unknown or the person chose the mapping) |
+| `ntasks_per_core`, `ntasks_per_core_source` | `1` from `jarvis`, the value from `pipeline.scheduler` (or `.sbatch_args`), or `unset` when no ranks are requested |
+| `cores_per_rank`, `cores_claimed_per_node`, `fits` | whole cores per rank (`null` when ranks share a core), per node, and whether they fit the partition's cores (`null` when the topology is unknown or the mapping cannot be worked out) |
 | `exclusive`, `meaning`, `override` | whether the nodes are the job's alone, one sentence saying what the request claims, and how to change it |
 
 ## Ranks per node inside an allocation

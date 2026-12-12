@@ -93,12 +93,49 @@ def test_plan_flags_more_ranks_than_cores():
 def test_plan_person_opt_out_and_unknown_topology():
     plan = _plan({"nodes": 1, "ntasks_per_node": 24, "ntasks_per_core": False})
     assert plan["fits"] is None and plan["ntasks_per_core_source"] == "pipeline.scheduler"
+    assert "set in the job request" in plan["meaning"]
+    assert "cannot work out the cores" in plan["meaning"]
+    assert "person" not in plan["meaning"]
     plan = _plan({"nodes": 1, "ntasks_per_node": 4}, topology=NO_CPU)
     assert plan["source"] is None and plan["fits"] is None
     assert plan["cores_per_rank"] is None and plan["threads_per_core"] is None
     assert "has no cpu section" in plan["meaning"]
     # the scheduler's configuration is carried as unconfirmed evidence, never sized from
     assert plan["scheduler_reports"]["confirmed"] is False
+
+
+def test_plan_reads_numeric_ntasks_per_core_from_job_request():
+    plan = _plan({"nodes": 1, "ntasks_per_node": 20, "cpus_per_task": 1,
+                  "ntasks_per_core": "1", "exclusive": True, "partition": None})
+    assert plan["ntasks_per_core"] == 1
+    assert plan["ntasks_per_core_source"] == "pipeline.scheduler"
+    assert plan["cores_per_rank"] == 1
+    assert plan["cores_claimed_per_node"] == 20
+    assert plan["fits"] is True
+    assert plan["meaning"] == (
+        "each rank claims 1 whole core(s): 20 ranks per node claim 20 of the 20 "
+        "physical cores (2 hardware thread(s) per core) on the site's default partition")
+
+    shared = _plan({"nodes": 1, "ntasks_per_node": 40, "ntasks_per_core": "2",
+                    "exclusive": True})
+    assert shared["ntasks_per_core"] == 2
+    assert shared["cores_per_rank"] is None
+    assert shared["cores_claimed_per_node"] == 20
+    assert shared["fits"] is True
+    assert "up to 2 ranks share a core" in shared["meaning"]
+
+    no_smt = {**ARES_GRAPH, "threads_per_core": 1, "cpus_per_node": 20}
+    capped = _plan({"nodes": 1, "ntasks_per_node": 24, "ntasks_per_core": 2},
+                   topology=no_smt)
+    assert capped["cores_per_rank"] == 1
+    assert capped["cores_claimed_per_node"] == 24
+    assert capped["fits"] is False
+
+    bad = _plan({"nodes": 1, "ntasks_per_node": 20, "ntasks_per_core": "auto"})
+    assert bad["fits"] is None and "cannot work out the cores" in bad["meaning"]
+    raw = _plan({"nodes": 1, "ntasks_per_node": 20, "sbatch_args": ["--ntasks-per-core=1"]})
+    assert raw["fits"] is None and "cannot work out the cores" in raw["meaning"]
+    assert core_request("pbs", {"ntasks_per_node": 20, "ntasks_per_core": "1"})["source"] == "unset"
 
 
 def _fake_sysfs(root: Path, siblings: int, cores: int, sockets: int) -> None:
