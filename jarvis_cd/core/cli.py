@@ -1444,6 +1444,12 @@ class JarvisCLI(ArgParse):
                     "default": None,
                 },
                 {
+                    "name": "mpi_prefix",
+                    "msg": "MPI installation prefix to probe for transport support (default: $JARVIS_MPI_PREFIX)",
+                    "type": str,
+                    "default": None,
+                },
+                {
                     "name": "json",
                     "msg": "Emit the site-facts report as JSON",
                     "type": bool,
@@ -3972,7 +3978,8 @@ class JarvisCLI(ArgParse):
 
         self._site_facts_call(lambda: show_site_facts(
             self.rg_manager, nodes=self.kwargs.get("nodes"),
-            flavour=self.kwargs.get("flavour")))
+            flavour=self.kwargs.get("flavour"),
+            mpi_prefix=self.kwargs.get("mpi_prefix")))
 
     def rg_facts_answer(self):
         """Validate and record a person's answer to a site-fact question."""

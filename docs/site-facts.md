@@ -72,10 +72,13 @@ cluster does:
   `ucx_device`, plus `rdma_port`, `rdma_link_layer`, `ucx_status` and
   `ucx_transports` when the collector recorded them, and the node's `ucx`
   `status`, `ucx_info` and `rdma_devices`. Keys an older collector didn't
-  record stay out, so those graphs keep their digests.
+  record stay out, so those graphs keep their digests;
+- `mpi_transport` (when the selected MPI build was probed): its `flavour`,
+  `prefix`, `rdma_capable`, `uses_ucx`, `rdma_transports`, and `components`
+  (Open MPI `pml`/`btl`/`osc`/`mtl`) or `device` (MPICH).
 
-It holds no timestamps, flavour name, reason codes or override, so
-re-collecting the same cluster gives the same `issue_id`.
+It holds no timestamps, reason codes or override, so re-collecting the same
+cluster with the same MPI gives the same `issue_id`.
 
 ## `net.launch` reasons and severity
 
@@ -89,7 +92,8 @@ JARVIS's pick, and the issue rides along so an agent can still engage.
 | `near_equal_data` | another network has the data network's class and is within 10% of its speed, or both speeds are unknown | advisory |
 | `interface_names_differ` | the data or control network has different interface names on the nodes | block for MPICH and Intel MPI (they take a name); advisory when the flavour isn't known yet; silent for Open MPI (it takes the CIDR) |
 | `rdma_not_active` | the data network has an RDMA device whose port isn't ACTIVE on every node, so `UCX_NET_DEVICES` isn't set | advisory |
-| `ucx_device_unusable` | the data network's RDMA port is ACTIVE, but UCX on some nodes can't use it (`ucx_status` `not_listed_by_ucx`, `ucx_info_missing` or `ucx_info_failed`), so `UCX_NET_DEVICES` isn't set. `ucx` maps each such host to its `status`, `port`, `link_layer`, `ucx_info`, `ucx_version` and `ucx_rdma_devices` | advisory |
+| `mpi_no_rdma_transport` | the data network has an ACTIVE RDMA port, but the selected MPI build itself has no RDMA transport (for example Open MPI built without `pml:ucx` or an RDMA `btl`/`mtl`, or MPICH built with `ch3:nemesis`/`ch3:sock`). Carries `rdma_device`, `mpi` (`flavour`, `prefix`, `probe_tool`, `components`/`device`, `linked_rdma_libs`), and `options[]` (`keep_tcp`, `reuse_site_mpi`, `build_mpi_with_ucx`) | advisory |
+| `ucx_device_unusable` | the data network's RDMA port is ACTIVE and the MPI uses UCX (or its build wasn't probed), but UCX on some nodes can't use it (`ucx_status` `not_listed_by_ucx`, `ucx_info_missing` or `ucx_info_failed`), so `UCX_NET_DEVICES` isn't set. `ucx` maps each such host to its `status`, `port`, `link_layer`, `ucx_info`, `ucx_version` and `ucx_rdma_devices` | advisory |
 | `control_fallback` | no network holds every node's hostname address, so control fell back (possibly to the data network) | advisory |
 | `collected_outside_allocation` | the net section wasn't collected inside a scheduler allocation | advisory |
 | `hosts_not_in_graph` | before submit: the job asks more nodes than the graph was collected on (`plan: collect_at_launch`: the launch collects their facts first). At launch, when that collection didn't run for them: the [hosts check](resource-graph-network.md#hosts-the-graph-has-not-seen) is a `warning` | advisory |
@@ -176,7 +180,7 @@ unknown, name-dependent reasons are advisory.
 ## Commands
 
 ```bash
-jarvis rg facts show [--nodes N] [--flavour F] [+json]
+jarvis rg facts show [--nodes N] [--flavour F] [--mpi_prefix P] [+json]
 jarvis rg facts answer <issue_id> --value accept|'{"data": X, "control": Y}' --reason R \
                        [--set_by NAME] [--proposed_by AGENT] [+json]
 jarvis rg facts answer --answers answers.json [+json]

@@ -296,11 +296,22 @@ class LocalMpiExec(LocalExec):
         hosts = list(self.hostfile.hosts)
         collected = None
         record = None
+        mpi_transport = None
         try:
+            prefix = net_util.resolve_mpi_prefix(
+                self.mpi_prefix, mpi_cmd=self.mpi_cmd, env=self.mpi_env
+            )
+            mpi_transport = net_util.probe_mpi_transport(
+                self.network_flavour, prefix, env=self.mpi_env
+            )
+            ucx_info = net_util.mpi_ucx_info(mpi_transport)
             net_status = net_util.net_section_status()
             net = net_status['net']
             if self.network_flavour != 'cray':
-                collected = self._collect_launch_net(net, hosts, form=net_status['form'])
+                collected = self._collect_launch_net(
+                    net, hosts, form=net_status['form'],
+                    ucx_info=ucx_info, mpi_transport=mpi_transport,
+                )
                 if collected and collected.get('net'):
                     net = collected['net']
             choice = net_util.resolve_launch_network(net, hosts)
@@ -312,6 +323,7 @@ class LocalMpiExec(LocalExec):
                     choice,
                     launcher_env=launcher_env,
                     rank_env=self.mpi_env,
+                    mpi_transport=mpi_transport,
                 )
             elif collected and collected.get('net'):
                 # Fresh facts with no usable network: the gate below decides.
@@ -323,6 +335,7 @@ class LocalMpiExec(LocalExec):
                     'flavour': self.network_flavour,
                     'applied': {'launcher_env': {}, 'rank_env': {}, 'args': {}},
                     'kept_from_caller': {},
+                    **({'mpi_transport': mpi_transport} if mpi_transport else {}),
                 }
         except JarvisIssueError:
             raise
@@ -343,7 +356,10 @@ class LocalMpiExec(LocalExec):
 
             # Facts the pre-launch check already saw are advisory here; facts
             # collected by this launch pass the same block rules as a check.
-            report = launch_site_facts(self.network_flavour, net, record, collected=gate)
+            report = launch_site_facts(
+                self.network_flavour, net, record, collected=gate,
+                mpi_transport=mpi_transport,
+            )
             if report:
                 # Recorded even with no issues: the launch's evaluation on its
                 # hosts supersedes the check's graph-wide prediction.
@@ -372,7 +388,8 @@ class LocalMpiExec(LocalExec):
             )
         return record
 
-    def _collect_launch_net(self, net, hosts, form=None):
+    def _collect_launch_net(self, net, hosts, form=None, *, ucx_info=None,
+                            mpi_transport=None):
         """Collect the launch hosts' net facts when the graph lacks them.
 
         Returns None when the graph covers the launch, else
@@ -384,7 +401,10 @@ class LocalMpiExec(LocalExec):
 
         if not net_util.launch_crosses_network(hosts):
             return None
-        reasons = net_util.net_collect_reasons(net, hosts=hosts, form=form)
+        reasons = net_util.net_collect_reasons(
+            net, hosts=hosts, form=form, ucx_info=ucx_info,
+            mpi_transport=mpi_transport,
+        )
         if not reasons:
             return None
         from ..core.rg_collector import collect_failure_issue, collect_net_facts
@@ -392,7 +412,7 @@ class LocalMpiExec(LocalExec):
         unique = list(dict.fromkeys(hosts))
         started = time.time()
         try:
-            result = collect_net_facts(unique, ssh_port=self.ssh_port)
+            result = collect_net_facts(unique, ssh_port=self.ssh_port, ucx_info=ucx_info)
         except Exception as error:  # a launch that needs facts never goes blind
             result = {'facts': {}, 'failures': {
                 host: {'host': host, 'via': None, 'exit_code': None, 'stderr': '',
@@ -407,7 +427,7 @@ class LocalMpiExec(LocalExec):
             'seconds': round(time.time() - started, 3),
         }
         if failures:
-            if reasons == ['graph_predates_ucx_verification']:
+            if set(reasons) <= {'graph_predates_ucx_verification', 'mpi_ucx_changed'}:
                 # Every host has facts already; only the UCX pin waits.
                 summary['fallback'] = ('the stored graph; its UCX device stays '
                                        'withheld (cause unverified_graph)')
