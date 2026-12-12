@@ -57,12 +57,16 @@ class _Termination:
 
 
 def _pipeline_commands(arguments: argparse.Namespace, action: str) -> List[List[str]]:
+    yaml_path = (
+        str(Path(arguments.snapshot_dir) / "pipeline.yaml")
+        if arguments.snapshot_dir
+        else arguments.pipeline_yaml
+    )
+    if action == "stop":
+        return [[sys.executable, "-m", "jarvis_cd.submit.stop", yaml_path]]
     cli = [sys.executable, "-m", "jarvis_cd.core.cli"]
-    extra = list(arguments.action_arg or []) if action != "stop" else []
-    if arguments.snapshot_dir:
-        yaml = str(Path(arguments.snapshot_dir) / "pipeline.yaml")
-        return [cli + ["ppl", action, "yaml", yaml] + extra]
-    return [cli + ["ppl", action, "yaml", arguments.pipeline_yaml] + extra]
+    extra = list(arguments.action_arg or [])
+    return [cli + ["ppl", action, "yaml", yaml_path] + extra]
 
 
 def _environment(arguments: argparse.Namespace, action: str) -> dict:
@@ -76,39 +80,100 @@ def _environment(arguments: argparse.Namespace, action: str) -> dict:
     return env
 
 
+def _kill_and_reap(proc: subprocess.Popen, reap_timeout: float) -> bool:
+    """Kill ``proc`` and its process group/tree, then wait up to ``reap_timeout`` s."""
+    _signal_tree(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+    try:
+        proc.wait(timeout=reap_timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def _run_steps(commands: List[List[str]], env: dict,
-               timeout: Optional[float] = None) -> int:
+               timeout: Optional[float] = None, *,
+               reap_timeout: float = 2.0) -> int:
     deadline = None if timeout is None else time.monotonic() + timeout
-    for command in commands:
-        remaining = None if deadline is None else max(deadline - time.monotonic(), 1)
-        try:
-            code = subprocess.run(command, env=env, timeout=remaining).returncode
-        except subprocess.TimeoutExpired:
-            return 124
-        if code:
-            return code
-    return 0
+    interrupted = _Termination() if timeout is not None else None
+    previous_sigterm = (
+        signal.signal(signal.SIGTERM, interrupted)
+        if interrupted is not None
+        else None
+    )
+    try:
+        for command in commands:
+            if interrupted is not None and interrupted.signal_name:
+                return 143
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                return 124
+            popen_kwargs: dict = {"env": env}
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(command, **popen_kwargs)
+            while True:
+                if interrupted is not None and interrupted.signal_name:
+                    _kill_and_reap(proc, reap_timeout)
+                    return 143
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        reaped = _kill_and_reap(proc, reap_timeout)
+                        if not reaped:
+                            print(
+                                f"JARVIS: step pid={proc.pid} still running after KILL "
+                                f"({reap_timeout:g}s); abandoning and returning rc=124",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        return 124
+                    wait_for: Optional[float] = (
+                        min(remaining, 1.0) if interrupted is not None else remaining
+                    )
+                else:
+                    wait_for = 1.0 if interrupted is not None else None
+                try:
+                    code = proc.wait(timeout=wait_for)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if code:
+                return code
+        return 0
+    finally:
+        if interrupted is not None and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _signal_tree(child: subprocess.Popen, signum: int) -> None:
-    try:
-        import psutil
-
-        for process in psutil.Process(child.pid).children(recursive=True):
-            try:
-                process.send_signal(signum)
-            except psutil.Error:
-                pass
-    except Exception:
-        pass
+    # Avoid importing psutil during an emergency kill on POSIX: if the shared
+    # filesystem is stalled, importing from site-packages can block on NFS.
+    # Use psutil if it is already loaded or on hosts without process groups.
     killpg = getattr(os, "killpg", None)
+    psutil_mod = sys.modules.get("psutil")
+    if psutil_mod is None and killpg is None:
+        try:
+            import psutil as psutil_mod
+        except Exception:
+            psutil_mod = None
+    if psutil_mod is not None:
+        try:
+            for process in psutil_mod.Process(child.pid).children(recursive=True):
+                try:
+                    process.send_signal(signum)
+                except psutil_mod.Error:
+                    pass
+        except Exception:
+            pass
     try:
         if killpg is None:
             raise OSError("no process groups on this host")
         killpg(child.pid, signum)
     except OSError:
         try:
-            child.send_signal(signum)
+            if signum == getattr(signal, "SIGKILL", None):
+                child.kill()
+            else:
+                child.send_signal(signum)
         except OSError:
             pass
 
