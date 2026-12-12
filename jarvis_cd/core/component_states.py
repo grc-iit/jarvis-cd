@@ -4,7 +4,14 @@ One JSON line per transition, schema ``jarvis.job.v1``::
 
     {"schema_version": "jarvis.job.v1", "component": "xcompact3d",
      "package": "builtin.xcompact3d", "state": "running",
-     "hosts": ["ares-comp-01", ...], "at": "2025-...Z", "reason": null}
+     "hosts": ["ares-comp-01", ...], "at": "2025-...Z", "clock": "ares-comp-01",
+     "reason": null}
+
+``at`` is read from the clock of the host that wrote the line, named in
+``clock``: ``ppl submit``'s lines come from the submitting host (often a login
+node), the run's from the job's node. Hosts' clocks can be minutes apart, so
+``at`` is only comparable between lines with the same ``clock``; line order
+is the order the lines were appended.
 
 States are ``waiting``, ``starting``, ``running``, ``done``, ``failed`` and
 ``cancelled``; a component's latest line is its state. The first terminal
@@ -22,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -100,6 +108,7 @@ def append_component_state(
             "state": state,
             "hosts": list(hosts) if hosts is not None else None,
             "at": _utc_now(),
+            "clock": socket.gethostname(),
             "reason": (str(reason)[:512] if reason else None),
         }
         data = (json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
