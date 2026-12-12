@@ -3524,7 +3524,9 @@ class Pipeline:
         print(f"Shared directory: {pipeline_shared_dir}")
         print(f"Private directory: {pipeline_private_dir}")
 
-    def load(self, load_type: str = None, pipeline_file: str = None):
+    def load(
+        self, load_type: Optional[str] = None, pipeline_file: Optional[str] = None
+    ):
         """
         Load pipeline from file or current configuration.
 
@@ -3537,6 +3539,17 @@ class Pipeline:
             self._load_from_config()
         else:
             raise ValueError("No pipeline name or file specified")
+
+    def load_for_stop(
+        self, load_type: Optional[str] = None, pipeline_file: Optional[str] = None
+    ) -> "Pipeline":
+        """Load only what ``stop()`` needs: no install phase, no save, no config rewrite."""
+        self._install_on_load = "skip"
+        self._for_stop = True
+        if self.name is not None:
+            self.name = validate_pipeline_id(self.name)
+        self.load(load_type, pipeline_file)
+        return self
 
     def save(self):
         """
@@ -4469,22 +4482,26 @@ class Pipeline:
             prefix = "package"
         digest = hashlib.sha256(package_id.encode("utf-8")).hexdigest()[:12]
         progress_dir = Path(execution_root) / "progress"
-        progress_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name != "nt":
-            progress_dir.chmod(0o700)
+        if not progress_dir.is_dir():
+            progress_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name != "nt":
+                progress_dir.chmod(0o700)
         progress_path = progress_dir / f"{prefix}-{digest}.jsonl"
         artifact_dir = Path(execution_root) / "artifacts"
-        artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name != "nt":
-            artifact_dir.chmod(0o700)
+        if not artifact_dir.is_dir():
+            artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name != "nt":
+                artifact_dir.chmod(0o700)
         artifact_path = artifact_dir / f"{prefix}-{digest}.jsonl"
         runtime_dir = Path(execution_root) / "service-runtimes"
-        runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name != "nt":
-            runtime_dir.chmod(0o700)
+        if not runtime_dir.is_dir():
+            runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name != "nt":
+                runtime_dir.chmod(0o700)
         runtime_path = runtime_dir / f"{prefix}-{digest}.jsonl"
         provenance_dir = Path(execution_root) / "provenance"
-        provenance_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not provenance_dir.is_dir():
+            provenance_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         package_config = pkg_def.get("config", {})
         package_containerized = isinstance(package_config, dict) and (
             package_config.get("deploy_mode") == "container"
@@ -5817,22 +5834,29 @@ class Pipeline:
         # Initialize packages and interceptors
         self.packages = []
         self.interceptors = {}
+        for_stop = bool(getattr(self, "_for_stop", False))
 
         # Process interceptors from script format
-        interceptors_list = pipeline_config.get("interceptors", [])
-        for interceptor_def in interceptors_list:
-            interceptor_id = interceptor_def.get(
-                "pkg_name", interceptor_def["pkg_type"].split(".")[-1]
-            )
-            interceptor_entry = self._process_package_definition(
-                interceptor_def, interceptor_id
-            )
-            self.interceptors[interceptor_id] = interceptor_entry
+        if not for_stop:
+            interceptors_list = pipeline_config.get("interceptors", [])
+            for interceptor_def in interceptors_list:
+                interceptor_id = interceptor_def.get(
+                    "pkg_name", interceptor_def["pkg_type"].split(".")[-1]
+                )
+                interceptor_entry = self._process_package_definition(
+                    interceptor_def, interceptor_id
+                )
+                self.interceptors[interceptor_id] = interceptor_entry
 
         # Process packages from script format
         for pkg_def in pipeline_config.get("pkgs", []):
             pkg_id = pkg_def.get("pkg_name", pkg_def["pkg_type"].split(".")[-1])
-            package_entry = self._process_package_definition(pkg_def, pkg_id)
+            if for_stop:
+                package_entry = self._process_package_definition_for_stop(
+                    pkg_def, pkg_id, merge_defaults=False
+                )
+            else:
+                package_entry = self._process_package_definition(pkg_def, pkg_id)
             self.packages.append(package_entry)
 
         # Load environment from separate file
@@ -5847,7 +5871,8 @@ class Pipeline:
         else:
             self.env = {}
 
-        self._validate_interceptor_links()
+        if not for_stop:
+            self._validate_interceptor_links()
 
     def _load_install_publisher(self, policy: str, snapshot_marker):
         """Progress callback for a load's install phase inside a scheduler job.
@@ -6120,28 +6145,45 @@ class Pipeline:
         else:
             self.scheduler = None
 
+        for_stop = bool(getattr(self, "_for_stop", False))
+
         # Process interceptors
-        interceptors_list = pipeline_def.get("interceptors", [])
-        for interceptor_def in interceptors_list:
-            interceptor_id = interceptor_def.get(
-                "pkg_name", interceptor_def["pkg_type"].split(".")[-1]
-            )
-            interceptor_entry = self._process_package_definition(
-                interceptor_def, interceptor_id
-            )
-            self.interceptors[interceptor_id] = interceptor_entry
+        if not for_stop:
+            interceptors_list = pipeline_def.get("interceptors", [])
+            for interceptor_def in interceptors_list:
+                interceptor_id = interceptor_def.get(
+                    "pkg_name", interceptor_def["pkg_type"].split(".")[-1]
+                )
+                interceptor_entry = self._process_package_definition(
+                    interceptor_def, interceptor_id
+                )
+                self.interceptors[interceptor_id] = interceptor_entry
 
         # Process packages
         for pkg_def in pipeline_def.get("pkgs", []):
             pkg_id = pkg_def.get("pkg_name", pkg_def["pkg_type"].split(".")[-1])
-            package_entry = self._process_package_definition(pkg_def, pkg_id)
+            if for_stop:
+                package_entry = self._process_package_definition_for_stop(
+                    pkg_def, pkg_id, merge_defaults=(snapshot_marker is None)
+                )
+            else:
+                package_entry = self._process_package_definition(pkg_def, pkg_id)
             self.packages.append(package_entry)
 
         # Validate type-correct interceptor definitions and explicit links.
-        self._validate_interceptor_links()
+        if not for_stop:
+            self._validate_interceptor_links()
 
         # Propagate base_deploy_mode -> per-package deploy_mode
         self._propagate_deploy_mode()
+
+        if for_stop:
+            self._install_activation = {
+                "method": "none", "policy": "skip",
+                "why_not_loaded": "install phase skipped for stop",
+            }
+            self._install_policy = "skip"
+            return
 
         # Install phase: dispatch to per-installer plans based on each
         # package's install_method (falling back to base_deploy_mode for
@@ -6432,6 +6474,39 @@ class Pipeline:
         # check them here against what the pipeline actually gives.
         self._validate_required_config(pkg_type, merged_config, explicit_only=True)
 
+        return {
+            "pkg_type": pkg_type,
+            "pkg_id": pkg_id,
+            "pkg_name": pkg_type.split(".")[-1],
+            "global_id": f"{self.name}.{pkg_id}",
+            "config": merged_config,
+        }
+
+    def _process_package_definition_for_stop(
+        self, pkg_def: Dict[str, Any], pkg_id: str, *, merge_defaults: bool
+    ) -> Dict[str, Any]:
+        """Build a package entry for ``stop()`` without redundant instantiations.
+
+        A sealed scheduler snapshot or saved pipeline config already has defaults
+        merged and validated, so ``merge_defaults=False`` avoids importing and
+        instantiating the package twice before ``stop()`` instantiates it.
+        """
+        pkg_type = pkg_def["pkg_type"]
+        if "." not in pkg_type:
+            resolved_type = self.jarvis.find_package(pkg_type)
+            if resolved_type:
+                pkg_type = resolved_type
+
+        yaml_config = {
+            k: v for k, v in pkg_def.items() if k not in ["pkg_type", "pkg_name"]
+        }
+        if merge_defaults:
+            merged_config = self._get_package_default_config(pkg_type).copy()
+            merged_config.update(yaml_config)
+        else:
+            merged_config = yaml_config
+
+        merged_config = self._expand_env_in_config(merged_config)
         return {
             "pkg_type": pkg_type,
             "pkg_id": pkg_id,

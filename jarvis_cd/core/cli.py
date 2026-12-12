@@ -2179,12 +2179,13 @@ class JarvisCLI(ArgParse):
         if self.repo_manager is None:
             self.repo_manager = RepositoryManager(self.jarvis_config)
 
-    def _ensure_initialized(self):
-        """Ensure Jarvis is initialized before running commands"""
+    def _ensure_jarvis_root(self) -> Jarvis:
+        """Verify Jarvis is initialized without constructing managers or loading current_pipeline."""
         if self.jarvis_config is None:
             self.jarvis_config = Jarvis.get_instance()
 
-        if not self.jarvis_config.is_initialized():
+        jarvis_config = self.jarvis_config
+        if not jarvis_config.is_initialized():
             if self.kwargs.get("json") or "+json" in sys.argv[1:]:
                 from jarvis_cd.core.issues import JarvisIssueError
 
@@ -2192,26 +2193,30 @@ class JarvisCLI(ArgParse):
             print("Error: Jarvis not initialized. Run 'jarvis init' first.")
             sys.exit(1)
 
-        # Get Jarvis singleton instance (same as jarvis_config now)
         if self.jarvis is None:
-            self.jarvis = self.jarvis_config
+            self.jarvis = jarvis_config
+        return jarvis_config
+
+    def _ensure_initialized(self):
+        """Ensure Jarvis is initialized before running commands"""
+        jarvis_config = self._ensure_jarvis_root()
 
         # Initialize managers
         if self.repo_manager is None:
-            self.repo_manager = RepositoryManager(self.jarvis_config)
+            self.repo_manager = RepositoryManager(jarvis_config)
         if self.env_manager is None:
-            self.env_manager = EnvironmentManager(self.jarvis_config)
+            self.env_manager = EnvironmentManager(jarvis_config)
         if self.rg_manager is None:
             self.rg_manager = ResourceGraphManager()
         if self.pipeline_index_manager is None:
-            self.pipeline_index_manager = PipelineIndexManager(self.jarvis_config)
+            self.pipeline_index_manager = PipelineIndexManager(jarvis_config)
         if self.module_manager is None:
             from jarvis_cd.core.module_manager import ModuleManager
 
-            self.module_manager = ModuleManager(self.jarvis_config)
+            self.module_manager = ModuleManager(jarvis_config)
 
         # Load current pipeline if one exists
-        current_pipeline_name = self.jarvis_config.get_current_pipeline()
+        current_pipeline_name = jarvis_config.get_current_pipeline()
         if current_pipeline_name:
             try:
                 self.current_pipeline = Pipeline(current_pipeline_name)
@@ -2946,17 +2951,21 @@ class JarvisCLI(ArgParse):
         self.current_pipeline.start()
 
     def ppl_stop(self):
-        """Stop current pipeline, or a pipeline YAML without reinstalling"""
-        self._ensure_initialized()
+        """Stop current pipeline, or a pipeline YAML without reinstalling or saving"""
+        jarvis_config = self._ensure_jarvis_root()
         if self.kwargs.get("load_type", "current") == "yaml":
-            self._load_pipeline_yaml(
-                self.kwargs.get("pipeline_file"), install_on_load="skip"
-            ).stop()
+            pipeline_file = self.kwargs.get("pipeline_file")
+            if not pipeline_file:
+                raise ValueError("Pipeline file is required when load_type is 'yaml'")
+            Pipeline().load_for_stop("yaml", pipeline_file).stop()
             return
         if not self.current_pipeline:
-            current_name = self.jarvis_config.get_current_pipeline()
+            current_name = jarvis_config.get_current_pipeline()
             if current_name:
-                self.current_pipeline = Pipeline(current_name)
+                pipeline = Pipeline()
+                pipeline.name = current_name
+                pipeline.load_for_stop()
+                self.current_pipeline = pipeline
             else:
                 raise ValueError("No current pipeline to stop")
 
