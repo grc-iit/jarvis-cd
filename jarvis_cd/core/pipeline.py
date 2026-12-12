@@ -3,6 +3,8 @@ Pipeline management for Jarvis-CD.
 Provides the consolidated Pipeline class that combines pipeline creation, loading, and execution.
 """
 
+import ast
+import inspect
 import os
 import hashlib
 import json
@@ -15,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import yaml
 from contextlib import ExitStack
@@ -73,20 +76,62 @@ class StoppedOnRequest(RuntimeError):
     """The pipeline ended because someone asked it to stop, not because a step failed."""
 
 
-def _class_declares_stop(pkg_class: type, deploy_mode: str = "default") -> bool:
-    """Whether a package class has a ``stop()`` of its own.
+def _function_body_is_empty(fn: Any) -> bool:
+    """Whether ``fn`` is a Python function whose body does nothing.
 
-    The JARVIS base classes' ``stop()`` is a no-op, except ``RouteApp``'s,
-    which forwards to the ``deploy_mode`` delegate (``{Class}{Mode}`` in the
-    package's ``{mode}.py``); that delegate decides. A delegate that cannot be
-    imported counts as declaring one, so a graceful stop is never skipped
-    by mistake.
+    A body containing only docstrings, ``pass``, ``...``, or bare ``return`` /
+    ``return None`` asks nothing of the application. If ``fn`` is not a plain
+    Python function, is decorated, or its source cannot be read or parsed,
+    returns ``False`` so a graceful stop is never skipped by mistake.
+    """
+    if not inspect.isfunction(fn):
+        return False
+    try:
+        source = inspect.getsource(fn)
+        tree = ast.parse(textwrap.dedent(source))
+    except (OSError, TypeError, SyntaxError, IndentationError):
+        return False
+    if len(tree.body) != 1:
+        return False
+    node = tree.body[0]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if node.decorator_list:
+        return False
+    for stmt in node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
+                continue
+        if isinstance(stmt, ast.Return) and (
+            stmt.value is None
+            or (isinstance(stmt.value, ast.Constant) and stmt.value.value is None)
+        ):
+            continue
+        return False
+    return True
+
+
+def _classify_class_stop(pkg_class: type, deploy_mode: str = "default") -> str:
+    """Classify a package class's ``stop()`` as ``'declared'``, ``'empty'``, or ``'none'``.
+
+    The JARVIS base classes' ``stop()`` is a no-op (``'none'``), except
+    ``RouteApp``'s, which forwards to the ``deploy_mode`` delegate
+    (``{Class}{Mode}`` in the package's ``{mode}.py``); that delegate decides.
+    A delegate that cannot be imported counts as ``'declared'``, so a graceful
+    stop is never skipped by mistake. A package-defined ``stop()`` whose body
+    does nothing (only docstrings, ``pass``, ``...``, or bare ``return`` /
+    ``return None``) is ``'empty'``; if its source cannot be read, it counts as
+    ``'declared'``.
     """
     owner = next((cls for cls in pkg_class.__mro__ if "stop" in vars(cls)), None)
     if owner is None:
-        return False
+        return "none"
     if owner.__module__ != "jarvis_cd.core.route_pkg":
-        return not owner.__module__.startswith("jarvis_cd.")
+        if owner.__module__.startswith("jarvis_cd."):
+            return "none"
+        return "empty" if _function_body_is_empty(vars(owner)["stop"]) else "declared"
     import importlib
 
     module = f"{pkg_class.__module__.rsplit('.', 1)[0]}.{deploy_mode}"
@@ -94,10 +139,15 @@ def _class_declares_stop(pkg_class: type, deploy_mode: str = "default") -> bool:
     try:
         delegate = getattr(importlib.import_module(module), name)
     except (ImportError, AttributeError):
-        return True
+        return "declared"
     if not isinstance(delegate, type) or issubclass(delegate, pkg_class):
-        return True
-    return _class_declares_stop(delegate, deploy_mode)
+        return "declared"
+    return _classify_class_stop(delegate, deploy_mode)
+
+
+def _class_declares_stop(pkg_class: type, deploy_mode: str = "default") -> bool:
+    """Whether a package class has a non-empty ``stop()`` of its own."""
+    return _classify_class_stop(pkg_class, deploy_mode) == "declared"
 
 
 def _absolute_scheduler_log_path(value: object) -> str:
@@ -2468,8 +2518,10 @@ class Pipeline:
         the record (``termination.child_ended`` tells a clean stop from a
         forced one). A job
         that has not started is canceled instead, and so is one whose sealed
-        pipeline has no package declaring its own ``stop()`` (the JARVIS base
-        classes' no-op does not count): ``ppl stop`` would have nothing to ask.
+        pipeline has no package declaring a non-empty ``stop()`` (the JARVIS
+        base classes' no-op and empty-bodied overrides containing only a
+        docstring, ``pass``, ``...``, or bare ``return`` do not count):
+        ``ppl stop`` would have nothing to ask.
         ``stop_request.declared_stop`` lists the packages that do, and
         ``stop_request.reason`` says why a stop fell back to cancel.
         With ``wait_seconds`` the call polls until the record is terminal or
@@ -2516,15 +2568,30 @@ class Pipeline:
             request["command"] = None
             store.update(execution_id, metadata={"stop_request": request})
             return self.cancel_execution(execution_id)
+        empty_stop: List[str] = []
         try:
-            request["declared_stop"] = self._declared_stop_packages(execution_root)
+            declared_stop, empty_stop = self._inspect_stop_packages(execution_root)
+            request["declared_stop"] = declared_stop
         except Exception as exc:
             # Unreadable: keep the graceful path, which works for any pipeline.
             request["declared_stop_error"] = str(exc) or type(exc).__name__
         if request.get("declared_stop") == []:
             request["status"] = "fallback_cancel"
             request["fallback"] = "cancel"
-            request["reason"] = "no package in the pipeline declares a stop"
+            if empty_stop:
+                if len(empty_stop) == 1:
+                    request["reason"] = (
+                        f"no package in the pipeline declares a stop "
+                        f"({empty_stop[0]}'s stop() is empty and asks the application nothing)"
+                    )
+                else:
+                    names = ", ".join(empty_stop)
+                    request["reason"] = (
+                        f"no package in the pipeline declares a stop "
+                        f"({names} have empty stop() methods that ask the application nothing)"
+                    )
+            else:
+                request["reason"] = "no package in the pipeline declares a stop"
             request["command"] = None
             store.update(execution_id, metadata={"stop_request": request})
             return self.cancel_execution(execution_id)
@@ -6146,22 +6213,39 @@ class Pipeline:
             raise ValueError(f"Package class not found: {class_name} in {import_str}")
         return pkg_class, class_name
 
-    def _declared_stop_packages(self, execution_root: Path) -> List[str]:
-        """The packages of an execution's sealed pipeline that declare their own ``stop()``.
+    def _inspect_stop_packages(
+        self, execution_root: Path
+    ) -> tuple[List[str], List[str]]:
+        """Return ``(declared, empty)`` stop package lists for a sealed pipeline.
 
-        A containerized pipeline stops its containers, so every package counts.
+        A containerized pipeline stops its containers, so every package counts
+        as declared.
         """
         with open(Path(execution_root) / "input" / "pipeline.yaml", "r") as f:
             config = yaml.safe_load(f) or {}
-        declared = []
+        declared: List[str] = []
+        empty: List[str] = []
         for pkg_def in config.get("pkgs") or []:
             pkg_type = str(pkg_def["pkg_type"])
-            if config.get("container_image") or _class_declares_stop(
+            if config.get("container_image"):
+                declared.append(pkg_type)
+                continue
+            status = _classify_class_stop(
                 self._package_class(pkg_type)[0],
                 str(pkg_def.get("deploy_mode") or "default"),
-            ):
+            )
+            if status == "declared":
                 declared.append(pkg_type)
-        return declared
+            elif status == "empty":
+                empty.append(pkg_type)
+        return declared, empty
+
+    def _declared_stop_packages(self, execution_root: Path) -> List[str]:
+        """The packages of an execution's sealed pipeline that declare a non-empty ``stop()``.
+
+        A containerized pipeline stops its containers, so every package counts.
+        """
+        return self._inspect_stop_packages(execution_root)[0]
 
     def _bind_package_instance(
         self,

@@ -110,7 +110,7 @@ class TestDeclaredStop(unittest.TestCase):
 
         class Stoppable(Application):
             def stop(self):
-                pass
+                self._stopped = True
 
         class Child(Stoppable):
             pass
@@ -118,10 +118,47 @@ class TestDeclaredStop(unittest.TestCase):
         self.assertTrue(_class_declares_stop(Stoppable))
         self.assertTrue(_class_declares_stop(Child))
 
+    def test_empty_stop_does_not_count(self):
+        from jarvis_cd.core.pipeline import _class_declares_stop, _classify_class_stop
+        from jarvis_cd.core.pkg import Application
+
+        class DocOnly(Application):
+            def stop(self):
+                """No graceful stop."""
+
+        class PassOnly(Application):
+            def stop(self):
+                pass
+
+        class EllipsisOnly(Application):
+            def stop(self):
+                ...
+
+        class DocAndPass(Application):
+            def stop(self):
+                """No graceful stop."""
+                pass
+
+        class ReturnNone(Application):
+            def stop(self):
+                return None
+
+        for cls in (DocOnly, PassOnly, EllipsisOnly, DocAndPass, ReturnNone):
+            self.assertFalse(_class_declares_stop(cls))
+            self.assertEqual(_classify_class_stop(cls), 'empty')
+
+    def test_unreadable_stop_source_counts_as_declared(self):
+        from jarvis_cd.core.pipeline import _class_declares_stop
+        from jarvis_cd.core.pkg import Application
+
+        ns = {'Application': Application}
+        exec('class Dynamic(Application):\n    def stop(self):\n        pass\n', ns)
+        self.assertTrue(_class_declares_stop(ns['Dynamic']))
+
     def test_route_app_asks_its_delegate(self):
         from types import SimpleNamespace
 
-        from jarvis_cd.core.pipeline import _class_declares_stop
+        from jarvis_cd.core.pipeline import _class_declares_stop, _classify_class_stop
         from jarvis_cd.core.pkg import Application
         from jarvis_cd.core.route_pkg import RouteApp
 
@@ -131,15 +168,23 @@ class TestDeclaredStop(unittest.TestCase):
         class RoutedDefault(Application):
             pass
 
+        class RoutedEmpty(Application):
+            def stop(self):
+                """Delegate has no graceful stop."""
+
         class RoutedContainer(Application):
             def stop(self):
-                pass
+                self._stopped = True
 
         delegates = SimpleNamespace(
-            RoutedDefault=RoutedDefault, RoutedContainer=RoutedContainer
+            RoutedDefault=RoutedDefault,
+            RoutedEmpty=RoutedEmpty,
+            RoutedContainer=RoutedContainer,
         )
         with patch('importlib.import_module', return_value=delegates):
             self.assertFalse(_class_declares_stop(Routed, 'default'))
+            self.assertFalse(_class_declares_stop(Routed, 'empty'))
+            self.assertEqual(_classify_class_stop(Routed, 'empty'), 'empty')
             self.assertTrue(_class_declares_stop(Routed, 'container'))
         with patch('importlib.import_module', side_effect=ImportError('none')):
             self.assertTrue(_class_declares_stop(Routed, 'default'))
