@@ -275,7 +275,7 @@ finished doesn't hide the solver's result (see
 
 | Field | Content |
 |-------|---------|
-| `application` | `state` (`completed` when every step returned OK, `failed`, `cancelled`, or `running` if the run ended before the steps did), `steps` (the step `pkg_id`s that started), `failed_package` (the package whose start failed, or `null`) |
+| `application` | `state` (`completed` when every step returned OK and its progress record did not end `failed`, `unfinished` when a package exited without printing its declared completion line, `failed`, `cancelled`, or `running` if the run ended before the steps did), `steps` (the step `pkg_id`s that started), `failed_package` (the package whose start failed or did not finish, or `null`), and `evidence` (when a package's own progress record ended `failed`: exit status, last step against total, whether a declared completion line matched, and the program's last output lines) |
 | `services[]` | per background service: `pkg_id`, `package`, `outcome` (`stopped`, `returned`, `crashed` or `cancelled`), `after_steps` (`stop` or `keep`), `after_ready`, `ended_at` and `during_steps` (whether its `start()` ended before the last step returned), plus `error` and `exit_code` (when the error carries one) for `crashed` and `cancelled` |
 | `services_crashed` | the `pkg_id`s whose outcome is `crashed` |
 

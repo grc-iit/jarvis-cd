@@ -76,6 +76,10 @@ class StoppedOnRequest(RuntimeError):
     """The pipeline ended because someone asked it to stop, not because a step failed."""
 
 
+class UnfinishedPackageError(RuntimeError):
+    """A package returned without raising, but its own progress record says it did not finish."""
+
+
 def _function_body_is_empty(fn: Any) -> bool:
     """Whether ``fn`` is a Python function whose body does nothing.
 
@@ -3811,6 +3815,35 @@ class Pipeline:
                         self._time_package_phase(pkg_def, pkg_instance, "returned",
                                                  phase_started)
                         if is_step:
+                            progress_failure = self._package_progress_failure(pkg_def)
+                            if progress_failure is not None:
+                                reason = (
+                                    str(progress_failure.get("message") or "").strip()
+                                    or f"{pkg_def['pkg_type']} did not finish cleanly"
+                                )
+                                if self._stop_was_requested():
+                                    self._component_state(
+                                        pkg_def, "cancelled",
+                                        reason=f"stopped by request: {reason}",
+                                    )
+                                    self._application_outcome["state"] = "cancelled"
+                                    raise StoppedOnRequest(
+                                        f"Pipeline stopped on request at package "
+                                        f"'{pkg_def['pkg_id']}': {reason}"
+                                    )
+                                outcome_state = (
+                                    "unfinished"
+                                    if progress_failure.get("completion_signal")
+                                    == "missing_done_pattern"
+                                    else "failed"
+                                )
+                                self._component_state(pkg_def, "failed", reason=reason)
+                                self._application_outcome["state"] = outcome_state
+                                self._application_outcome["failed_package"] = str(
+                                    pkg_def["pkg_id"]
+                                )
+                                self._application_outcome["evidence"] = progress_failure
+                                raise UnfinishedPackageError(reason)
                             last_step_index = index
                             self._component_state(pkg_def, "done", reason="returned")
                         else:
@@ -3825,6 +3858,8 @@ class Pipeline:
                     # Print END message
                     logger.success(f"[{pkg_def['pkg_type']}] [START] END")
 
+                except UnfinishedPackageError:
+                    raise
                 except Exception as e:
                     if self._stop_was_requested():
                         logger.info(f"Package {pkg_def['pkg_id']} ended after the stop "
@@ -4267,7 +4302,18 @@ class Pipeline:
                     handle, "cancelled" if state == "cancelled" else "crashed",
                     steps_ended)
             else:
-                self._record_service_outcome(handle, "returned", steps_ended)
+                progress_failure = self._package_progress_failure(handle["pkg_def"])
+                if progress_failure is not None and not self._stop_was_requested():
+                    reason = (
+                        str(progress_failure.get("message") or "").strip()
+                        or f"{handle['pkg_def']['pkg_type']} did not finish cleanly"
+                    )
+                    handle["unfinished_evidence"] = progress_failure
+                    handle["error"] = UnfinishedPackageError(reason)
+                    self._component_state(handle["pkg_def"], "failed", reason=reason)
+                    self._record_service_outcome(handle, "unfinished", steps_ended)
+                else:
+                    self._record_service_outcome(handle, "returned", steps_ended)
         for handle in background:
             if handle["error"] is not None:
                 if self._stop_was_requested():
@@ -4275,6 +4321,19 @@ class Pipeline:
                         f"Pipeline stopped on request at background package "
                         f"'{handle['pkg_id']}': {handle['error']}"
                     ) from handle["error"]
+                if isinstance(handle["error"], UnfinishedPackageError):
+                    evidence = handle.get("unfinished_evidence")
+                    if getattr(self, "_application_outcome", None) is not None:
+                        self._application_outcome["state"] = (
+                            "unfinished"
+                            if isinstance(evidence, dict)
+                            and evidence.get("completion_signal") == "missing_done_pattern"
+                            else "failed"
+                        )
+                        self._application_outcome["failed_package"] = str(handle["pkg_id"])
+                        if isinstance(evidence, dict):
+                            self._application_outcome["evidence"] = evidence
+                    raise handle["error"]
                 raise RuntimeError(
                     f"Background package '{handle['pkg_id']}' failed: {handle['error']}"
                 ) from handle["error"]
@@ -4325,6 +4384,56 @@ class Pipeline:
             if isinstance(code, int):
                 record["exit_code"] = code
         outcomes.append(record)
+
+    def _package_progress_failure(
+        self, pkg_def: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Return typed failure evidence when a package's own progress ended FAILED."""
+        execution_root = getattr(self, "_execution_root", None)
+        if execution_root is None:
+            return None
+        package_id = str(pkg_def.get("pkg_id") or pkg_def.get("pkg_type") or "package")
+        prefix = re.sub(r"[^A-Za-z0-9_-]", "-", package_id).strip("-")[:48] or "package"
+        digest = hashlib.sha256(package_id.encode("utf-8")).hexdigest()[:12]
+        progress_path = Path(execution_root) / "progress" / f"{prefix}-{digest}.jsonl"
+        if not progress_path.exists():
+            return None
+        try:
+            from jarvis_cd.progress import ProgressState, ProgressStore
+
+            latest = ProgressStore(progress_path).latest()
+        except Exception:
+            return None
+        if latest is None or latest.state is not ProgressState.FAILED:
+            return None
+        meta: Dict[str, Any] = dict(latest.metadata or {})
+        raw_unfinished = meta.get("unfinished")
+        unfinished: Optional[Dict[str, Any]] = (
+            dict(raw_unfinished)
+            if isinstance(raw_unfinished, Mapping)
+            else None
+        )
+        evidence: Dict[str, Any] = {
+            "package_id": package_id,
+            "package_name": str(pkg_def.get("pkg_type") or package_id),
+            "state": latest.state.value,
+            "message": latest.message,
+            "completion_signal": meta.get("completion_signal"),
+            "return_code": meta.get("return_code"),
+            "current": latest.current,
+            "total": latest.total,
+            "unit": latest.unit,
+        }
+        if isinstance(meta.get("done_pattern_declared"), bool):
+            evidence["done_pattern_declared"] = meta["done_pattern_declared"]
+        if isinstance(meta.get("done_matched"), bool):
+            evidence["done_matched"] = meta["done_matched"]
+        if unfinished is not None:
+            evidence["unfinished"] = unfinished
+            log_tail = unfinished.get("log_tail")
+            if isinstance(log_tail, list):
+                evidence["log_tail"] = list(log_tail)
+        return evidence
 
     def _publish_outcomes(self, store: Any, execution_id: str) -> None:
         """Write the application's and each service's result, separately."""
