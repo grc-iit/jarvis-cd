@@ -231,6 +231,7 @@ class Installer(ABC):
                     print(f"Installer '{method}': checking {len(pkg_list)} pkg(s)")
                 else:
                     print(f"Installer '{method}': installing {len(pkg_list)} pkg(s)")
+                method_started = time.monotonic()
                 try:
                     result = (installer.check(ppl, pkg_list) if mode == "check"
                               else installer.install(ppl, pkg_list))
@@ -254,7 +255,12 @@ class Installer(ABC):
                         "issues": [issue["issue_id"] for issue in failure.issues],
                     }
                     break
-                report["installers"][method] = result or {"status": "done"}
+                method_elapsed = round(time.monotonic() - method_started, 3)
+                recorded_result = result or {"status": "done"}
+                report["installers"][method] = recorded_result
+                if method != "spack" and not plan_only_active():
+                    _record_method_install_costs(
+                        method, pkg_list, mode, method_elapsed, recorded_result, context)
         finally:
             if owns_context:
                 context.close()
@@ -1052,6 +1058,52 @@ def _record_install_costs(pkg_list, record: Mapping[str, Any], resolve_seconds: 
         for node, seconds in (entry.get("node_build_seconds") or {}).items():
             updates.setdefault(str(node), {}).update(
                 node_build_seconds=seconds, node_build_host=host, node_built_at=now)
+    if not updates:
+        return
+    try:
+        placement.record_costs(placement.costs_path(context.decisions_path), updates)
+    except OSError as error:
+        context.log(f"install costs not recorded: {error}\n")
+
+
+def _record_method_install_costs(method: str, pkg_list, mode: str,
+                                 elapsed_seconds: float,
+                                 result: Mapping[str, Any], context) -> None:
+    """Record measured check or install duration for a non-Spack method."""
+    from jarvis_cd.core import install_placement as placement, site_copies
+    from jarvis_cd.core.spack_install import _utc_now
+
+    if context is None or context.decisions_path is None:
+        return
+    status = str(result.get("status") or "")
+    valid = (("done", "satisfied", "installed", "missing") if mode == "check"
+             else ("done", "satisfied", "installed"))
+    if status not in valid:
+        return
+    host = socket.gethostname()
+    now = _utc_now()
+    pre_loads = getattr(context, "site_load_seconds", None)
+    updates: Dict[str, Dict[str, Any]] = {}
+    for pkg_def in pkg_list:
+        key = placement.package_cost_key(method, pkg_def)
+        pre = 0.0
+        if method == site_copies.METHOD and isinstance(pre_loads, dict):
+            pre = float(pre_loads.pop(site_copies.pkg_key(pkg_def), 0.0))
+        seconds = round(elapsed_seconds + pre, 3)
+        if mode == "check":
+            updates[key] = {
+                "check_seconds": seconds,
+                "check_host": host,
+                "checked_at": now,
+                "check_packages": len(pkg_list),
+            }
+        else:
+            updates[key] = {
+                "install_seconds": seconds,
+                "install_host": host,
+                "installed_at": now,
+                "install_packages": len(pkg_list),
+            }
     if not updates:
         return
     try:

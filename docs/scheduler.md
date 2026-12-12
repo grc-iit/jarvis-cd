@@ -716,10 +716,13 @@ time = ceil((startup + estimate) × factor / 5 min) × 5 min, capped at MaxTime
   already built are subtracted. A check record whose only changed inputs
   are the recorded decisions (answers given after the check, often to its
   own questions) or `spack.lock` still counts, and
-  `estimate.check_record.stale` names them.
-- When anything is unmeasured (a node never built here, a check never
-  timed, a package with no check record, a pip, conda or container
-  install, which JARVIS does not time), the time is the install partition's
+  `estimate.check_record.stale` names them. For every other install method
+  (`site`, `pip`, `conda`, `container`), JARVIS records each package's
+  measured `check_seconds` and `install_seconds` separately in
+  `install-costs.json` on the first run and sizes subsequent runs from them.
+- When anything is unmeasured (a node never built here, a check or install
+  never timed at this site, or a Spack package with no check record), the
+  time is the install partition's
   `MaxTime` (`source: partition_max_time`). `estimate.unknown` lists the
   packages, each build entry's `unmeasured` lists its nodes, and `why` says
   so. With no `MaxTime` known (not Slurm, `UNLIMITED`, or `scontrol`
