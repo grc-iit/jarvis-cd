@@ -3785,6 +3785,19 @@ class Pipeline:
             self._application_outcome: Dict[str, Any] = {
                 "state": "running", "steps": [], "failed_package": None}
             for index, pkg_def in enumerate(self.packages):
+                if self._stop_was_requested():
+                    logger.info(
+                        f"Stop requested before starting package '{pkg_def['pkg_id']}'; "
+                        "skipping remaining packages"
+                    )
+                    for remaining in self.packages[index:]:
+                        self._component_state(
+                            remaining,
+                            "cancelled",
+                            reason="stopped on request before start",
+                        )
+                    self._application_outcome["state"] = "cancelled"
+                    break
                 try:
                     # Print BEGIN message
                     logger.success(f"[{pkg_def['pkg_type']}] [START] BEGIN")
@@ -3890,7 +3903,8 @@ class Pipeline:
                     raise RuntimeError(
                         f"Pipeline startup failed at package '{pkg_def['pkg_id']}': {text}"
                     ) from e
-            self._application_outcome["state"] = "completed"
+            if self._application_outcome.get("state") == "running":
+                self._application_outcome["state"] = "completed"
             self._stop_services_after_steps(background, last_step_index)
             self._wait_background_packages(background)
 
@@ -4161,14 +4175,20 @@ class Pipeline:
                 reason="queued" if not hosts_known else None)
 
     def _stop_was_requested(self) -> bool:
-        """A cancel/stop of this execution is under way (its stop claims or record)."""
+        """A cancel/stop of this execution is under way (its stop request, claims or record)."""
+        execution_root = getattr(self, "_execution_root", None)
+        if execution_root is not None:
+            from jarvis_cd.core.scheduler import STOP_REQUEST_NAME
+
+            if (Path(execution_root) / STOP_REQUEST_NAME).is_file():
+                return True
         marker = self._stopped_marker_path()
         if marker is not None:
             claims = marker.parent / "stop-claims"
             if marker.is_file() or (claims.is_dir() and any(claims.iterdir())):
                 return True
         execution_id = getattr(self, "_execution_id", None)
-        if getattr(self, "_execution_root", None) is None or not execution_id:
+        if execution_root is None or not execution_id:
             return False
         try:
             metadata = self._execution_store().get(execution_id).metadata
@@ -4240,6 +4260,8 @@ class Pipeline:
                 logger.success(f"[{pkg_def['pkg_type']}] [START] ready")
                 handle["start_outcome"] = "ready"
                 handle["ready"] = True
+                if self._stop_was_requested():
+                    handle["ready_during_stop"] = True
                 return handle
             if state is False:
                 raise RuntimeError("service reported failed/stopped before ready")
@@ -4303,8 +4325,34 @@ class Pipeline:
             + ", ".join(handle["pkg_id"] for handle in background)
         )
         for handle in background:
+            retried_stop = False
+            retry_after: Optional[float] = None
             while handle["thread"].is_alive():
                 handle["thread"].join(1.0)
+                if (
+                    not retried_stop
+                    and handle["thread"].is_alive()
+                    and handle.get("ready_during_stop")
+                    and str(handle["pkg_id"]) in self._read_stopped_by_request()
+                ):
+                    if retry_after is None:
+                        retry_after = time.monotonic() + 2.0
+                    elif time.monotonic() >= retry_after:
+                        retried_stop = True
+                        pkg_instance = handle.get("instance")
+                        if pkg_instance is not None and hasattr(pkg_instance, "stop"):
+                            logger.info(
+                                f"[{handle['pkg_def']['pkg_type']}] [STOP] "
+                                "stopping background package that became ready "
+                                "after stop request"
+                            )
+                            try:
+                                pkg_instance.stop()
+                            except Exception as error:
+                                logger.error(
+                                    f"Error stopping late-ready package "
+                                    f"'{handle['pkg_id']}': {error}"
+                                )
         steps_ended = getattr(self, "_steps_ended_monotonic", None)
         for handle in background:
             if handle["error"] is not None:
@@ -5131,6 +5179,32 @@ class Pipeline:
             self._components_waiting(self._execution_root)
             store.update(resolved_execution_id,
                          metadata={"component_states": _component_states_metadata()})
+            if self._stop_was_requested():
+                logger.info("Stop requested before configure; skipping pipeline start")
+                for pkg_def in self.packages:
+                    self._component_state(
+                        pkg_def,
+                        "cancelled",
+                        reason="stopped on request before configure",
+                    )
+                self._application_outcome = {
+                    "state": "cancelled",
+                    "steps": [],
+                    "failed_package": None,
+                }
+                self._end_phase_timings()
+                self._publish_outcomes(store, resolved_execution_id)
+                self._write_execution_provenance(store, resolved_execution_id)
+                self._record_site_facts(store, resolved_execution_id)
+                if record.mode == "scheduler":
+                    return store.get(resolved_execution_id).handle
+                return store.update(
+                    resolved_execution_id,
+                    state="canceled",
+                    terminal=True,
+                    return_code=0,
+                    error=None,
+                ).handle
             # Configure all packages before starting.
             # This runs _configure() on each package, which sets up
             # environment variables (e.g., CHI_SERVER_CONF) needed by start().
