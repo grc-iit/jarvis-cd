@@ -102,15 +102,28 @@ def parse_slurm_duration(value: str) -> Optional[int]:
 
 
 #: keys (and sbatch flags) that already say how tasks map to cores or
-#: hardware threads; any of them leaves the per-core request to the person
+#: hardware threads; any of them leaves the per-core request to the job request
 _CORE_KEYS = ("ntasks_per_core", "threads_per_core", "cores_per_socket",
               "sockets_per_node", "hint", "extra_node_info")
 _CORE_FLAGS = ("--ntasks-per-core", "--threads-per-core", "--cores-per-socket",
                "--sockets-per-node", "--hint", "--extra-node-info", "-B")
 
 
+def _parse_ntasks_per_core(value: Any) -> Any:
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return value
+    return value
+
+
 def core_request(provider: str, spec: Mapping[str, Any]) -> Dict[str, Any]:
-    """How ranks claim cores: Slurm ``--ntasks-per-core=1`` unless the person said.
+    """How ranks claim cores: Slurm ``--ntasks-per-core=1`` unless the job request sets one.
 
     With ``CR_CORE`` on nodes with several hardware threads per core, a task
     otherwise counts one hardware thread, so two ranks share a core. One task
@@ -122,7 +135,9 @@ def core_request(provider: str, spec: Mapping[str, Any]) -> Dict[str, Any]:
         return {"ntasks_per_core": None, "source": "unset", "key": None}
     for key in _CORE_KEYS:
         if key in spec:
-            return {"ntasks_per_core": spec.get(key) if key == "ntasks_per_core" else None,
+            value = (_parse_ntasks_per_core(spec.get(key))
+                     if key == "ntasks_per_core" else None)
+            return {"ntasks_per_core": value,
                     "source": "pipeline.scheduler", "key": key}
     for raw in spec.get("sbatch_args") or []:
         flag = str(raw).split("=", 1)[0]
