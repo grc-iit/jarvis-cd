@@ -25,7 +25,7 @@ import shutil
 import socket
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from jarvis_cd.util import stall as _stall
 
@@ -152,13 +152,14 @@ def parse_ucx_info_devices(text: str) -> Dict[str, List[str]]:
     return {device: sorted(transports) for device, transports in sorted(devices.items())}
 
 
-def probe_ucx() -> Dict[str, Any]:
+def probe_ucx(ucx_info_path: Optional[str] = None) -> Dict[str, Any]:
     """Ask this node's UCX which devices it can drive over RDMA.
 
-    ``$JARVIS_UCX_INFO`` names the ``ucx_info`` of the UCX the MPI uses when
-    that is not the one on ``PATH``. Only fixed arguments are passed.
+    ``$JARVIS_UCX_INFO`` (or an explicit ``ucx_info_path``) names the
+    ``ucx_info`` of the UCX the MPI uses when that is not the one on
+    ``PATH``. Only fixed arguments are passed.
     """
-    path = os.environ.get(UCX_INFO_ENVIRONMENT) or shutil.which("ucx_info")
+    path = ucx_info_path or os.environ.get(UCX_INFO_ENVIRONMENT) or shutil.which("ucx_info")
     if not path:
         return {"ucx_info": None, "status": "ucx_info_missing"}
     if not os.path.exists(path):
@@ -178,6 +179,308 @@ def probe_ucx() -> Dict[str, Any]:
         return dict(result, status="ucx_info_failed",
                     error=((listed.stderr or listed.stdout or "") + stalled)[-500:])
     return dict(result, status="ok", rdma_devices=parse_ucx_info_devices(listed.stdout))
+
+
+_OMPI_RDMA_BTLS = frozenset({"ofi", "openib", "uct", "usnic", "portals4"})
+_OMPI_RDMA_MTLS = frozenset({"ofi", "psm2", "psm", "portals4"})
+_RDMA_LIB_PREFIXES = (
+    "libucp.so", "libuct.so", "libucs.so",
+    "libibverbs.so", "librdmacm.so", "libfabric.so",
+    "libpsm2.so", "libpsm_infinipath.so", "libportals",
+)
+
+
+def parse_ompi_info_components(text: str) -> Dict[str, List[str]]:
+    """Parse pml/btl/osc/mtl component names from ``ompi_info`` output.
+
+    Supports both ``ompi_info --parsable`` (``mca:<fw>:<comp>:version:...``)
+    and plain ``ompi_info`` (``MCA <fw>: <comp> (...)``).
+    """
+    found: Dict[str, set] = {"pml": set(), "btl": set(), "osc": set(), "mtl": set()}
+    for line in text.splitlines():
+        match = re.match(r"^mca:(pml|btl|osc|mtl):([^:]+):(?:version|param):", line)
+        if match:
+            fw, comp = match.group(1), match.group(2)
+            if comp != "base":
+                found[fw].add(comp)
+    if not any(found.values()):
+        for line in text.splitlines():
+            match = re.match(r"^\s*MCA\s+(pml|btl|osc|mtl):\s+([^\s(:]+)", line)
+            if match:
+                fw, comp = match.group(1), match.group(2)
+                if comp != "base":
+                    found[fw].add(comp)
+    return {fw: sorted(names) for fw, names in found.items()}
+
+
+def parse_mpichversion(text: str) -> Dict[str, Any]:
+    """Parse device/netmod capabilities from ``mpichversion`` or ``mpiname -a``."""
+    device = None
+    configure = None
+    for line in text.splitlines():
+        match = re.match(r"^\s*(?:MPICH|MVAPICH\d*)\s+Device:\s*(.+?)\s*$", line, re.IGNORECASE)
+        if match:
+            device = match.group(1).strip()
+            continue
+        match = re.match(r"^\s*(?:MPICH|MVAPICH\d*)\s+Configure:\s*(.+?)\s*$", line, re.IGNORECASE)
+        if match:
+            configure = match.group(1).strip()
+    if not device and configure:
+        match = re.search(r"--with-device=(\S+)", configure)
+        if match:
+            device = match.group(1).strip("'\"")
+    if not device:
+        return {"status": "unknown", "device": None, "rdma_transports": [],
+                "uses_ucx": False, "rdma_capable": False}
+    low = device.lower()
+    transports: List[str] = []
+    if "ucx" in low:
+        transports.append("ucx")
+    if "ofi" in low:
+        transports.append("ofi")
+    for token in ("mrail", "ib", "verbs", "mxm", "psm2", "psm"):
+        if re.search(rf"(?:^|:|,){token}(?:$|:|,)", low):
+            if token not in transports:
+                transports.append(token)
+    return {
+        "status": "ok",
+        "device": device,
+        "rdma_transports": sorted(transports),
+        "uses_ucx": "ucx" in transports,
+        "rdma_capable": bool(transports),
+    }
+
+
+def _probe_linked_rdma_libs(paths: Sequence[Path]) -> Dict[str, Any]:
+    """Inspect ``ldd`` on existing MPI shared libraries for UCX/RDMA links."""
+    existing = [str(p) for p in paths if p.is_file()]
+    if not existing or not shutil.which("ldd"):
+        return {"linked_ucx": None, "linked_rdma_libs": []}
+    rdma_libs: set = set()
+    libucp_path: Optional[str] = None
+    for lib in existing:
+        try:
+            completed = _stall.run(["ldd", lib], what=f"ldd {os.path.basename(lib)}")
+        except OSError:
+            continue
+        if completed.returncode != 0:
+            continue
+        for line in (completed.stdout or "").splitlines():
+            match = re.match(r"^\s*(\S+)\s*=>\s*(\S+)", line)
+            if not match:
+                continue
+            soname, resolved = match.group(1), match.group(2)
+            if any(soname.startswith(prefix) for prefix in _RDMA_LIB_PREFIXES):
+                rdma_libs.add(soname)
+            if soname.startswith("libucp.so") and resolved.startswith("/") and not libucp_path:
+                libucp_path = resolved
+    linked_ucx = None
+    if libucp_path:
+        try:
+            lib_dir = Path(libucp_path).resolve().parent
+            ucx_prefix = lib_dir.parent if lib_dir.name in ("lib", "lib64") else lib_dir.parent
+            candidate = ucx_prefix / "bin" / "ucx_info"
+            linked_ucx = {
+                "libucp": libucp_path,
+                "ucx_prefix": str(ucx_prefix),
+                "ucx_info": str(candidate) if candidate.is_file() else None,
+            }
+        except OSError:
+            linked_ucx = {"libucp": libucp_path, "ucx_prefix": None, "ucx_info": None}
+    return {"linked_ucx": linked_ucx, "linked_rdma_libs": sorted(rdma_libs)}
+
+
+def resolve_mpi_prefix(
+    mpi_prefix: Optional[str] = None,
+    *,
+    mpi_cmd: Optional[str] = None,
+    env: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Resolve the selected MPI installation prefix from explicit value, env, or launcher."""
+    if mpi_prefix:
+        return str(mpi_prefix)
+    from_env = (env or {}).get("JARVIS_MPI_PREFIX") or os.environ.get("JARVIS_MPI_PREFIX")
+    if from_env:
+        return str(from_env)
+    if mpi_cmd:
+        token = str(mpi_cmd).split()[0]
+        if os.path.isabs(token) and os.path.isfile(token):
+            parent = Path(token).parent
+            if parent.name == "bin":
+                return str(parent.parent)
+    return None
+
+
+def probe_mpi_transport(
+    flavour: Optional[str],
+    mpi_prefix: Optional[str] = None,
+    *,
+    env: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Probe the selected MPI build's own transport capabilities and linked UCX.
+
+    Reads the MPI installation itself (``ompi_info`` for Open MPI,
+    ``mpichversion``/``mpiname`` for MPICH/MVAPICH, library links via ``ldd``)
+    instead of guessing from whatever ``ucx_info`` happens to be on ``PATH``.
+    Returns None when ``flavour`` is unknown or no probe binary is available.
+    """
+    if not flavour:
+        return None
+    flavour = str(flavour).lower()
+    prefix = resolve_mpi_prefix(mpi_prefix, env=env)
+    search_path = (env or {}).get("PATH") if env else None
+
+    if flavour == "cray":
+        return {
+            "status": "ok",
+            "flavour": "cray",
+            "prefix": prefix,
+            "probe_tool": None,
+            "rdma_transports": ["ofi"],
+            "uses_ucx": False,
+            "rdma_capable": True,
+            "linked_ucx": None,
+            "linked_rdma_libs": [],
+        }
+
+    if flavour == "intel":
+        libs = _probe_linked_rdma_libs(
+            [Path(prefix) / rel for rel in ("lib/release/libmpi.so", "lib/libmpi.so", "lib64/libmpi.so")]
+            if prefix else []
+        )
+        return {
+            "status": "ok",
+            "flavour": "intel",
+            "prefix": prefix,
+            "probe_tool": None,
+            "rdma_transports": ["ofi"],
+            "uses_ucx": False,
+            "rdma_capable": True,
+            "linked_ucx": None,
+            "linked_rdma_libs": libs["linked_rdma_libs"],
+        }
+
+    if flavour == "openmpi":
+        tool: Optional[str] = None
+        if prefix:
+            candidate = Path(prefix) / "bin" / "ompi_info"
+            if candidate.is_file():
+                tool = str(candidate)
+        else:
+            tool = shutil.which("ompi_info", path=search_path)
+            if tool:
+                resolved = Path(tool).resolve()
+                if resolved.parent.name == "bin":
+                    prefix = str(resolved.parent.parent)
+        if not tool:
+            return None
+        try:
+            completed = _stall.run([tool, "--parsable"], what="ompi_info --parsable")
+        except OSError as error:
+            return {"status": "probe_failed", "flavour": "openmpi", "prefix": prefix,
+                    "probe_tool": tool, "error": str(error)[-500:]}
+        if completed.returncode != 0:
+            stalled = _stall.stall_error(completed) or ""
+            return {"status": "probe_failed", "flavour": "openmpi", "prefix": prefix,
+                    "probe_tool": tool,
+                    "error": ((completed.stderr or completed.stdout or "") + stalled)[-500:]}
+        components = parse_ompi_info_components(completed.stdout or "")
+        if not any(components.values()):
+            return {"status": "unknown", "flavour": "openmpi", "prefix": prefix,
+                    "probe_tool": tool, "components": components}
+        rdma: set = set()
+        if "ucx" in components["pml"]:
+            rdma.add("ucx")
+        for btl in components["btl"]:
+            if btl in _OMPI_RDMA_BTLS:
+                rdma.add(btl)
+        for mtl in components["mtl"]:
+            if mtl in _OMPI_RDMA_MTLS:
+                rdma.add(mtl)
+        lib_candidates: List[Path] = []
+        if prefix:
+            base = Path(prefix)
+            for libdir in ("lib", "lib64"):
+                lib_candidates.extend([
+                    base / libdir / "libmpi.so",
+                    base / libdir / "openmpi" / "mca_pml_ucx.so",
+                    base / libdir / "openmpi" / "mca_osc_ucx.so",
+                ])
+        libs = _probe_linked_rdma_libs(lib_candidates)
+        return {
+            "status": "ok",
+            "flavour": "openmpi",
+            "prefix": prefix,
+            "probe_tool": tool,
+            "components": components,
+            "rdma_transports": sorted(rdma),
+            "uses_ucx": "ucx" in components["pml"],
+            "rdma_capable": bool(rdma),
+            "linked_ucx": libs["linked_ucx"],
+            "linked_rdma_libs": libs["linked_rdma_libs"],
+        }
+
+    if flavour == "mpich":
+        tool = None
+        args: List[str] = []
+        for name, extra in (("mpichversion", []), ("mpiname", ["-a"])):
+            if prefix:
+                candidate = Path(prefix) / "bin" / name
+                if candidate.is_file():
+                    tool, args = str(candidate), extra
+                    break
+            else:
+                found = shutil.which(name, path=search_path)
+                if found:
+                    tool, args = found, extra
+                    resolved = Path(found).resolve()
+                    if resolved.parent.name == "bin":
+                        prefix = str(resolved.parent.parent)
+                    break
+        if not tool:
+            return None
+        try:
+            completed = _stall.run([tool, *args], what=os.path.basename(tool))
+        except OSError as error:
+            return {"status": "probe_failed", "flavour": "mpich", "prefix": prefix,
+                    "probe_tool": tool, "error": str(error)[-500:]}
+        if completed.returncode != 0:
+            stalled = _stall.stall_error(completed) or ""
+            return {"status": "probe_failed", "flavour": "mpich", "prefix": prefix,
+                    "probe_tool": tool,
+                    "error": ((completed.stderr or completed.stdout or "") + stalled)[-500:]}
+        parsed = parse_mpichversion(completed.stdout or "")
+        lib_candidates = []
+        if prefix:
+            base = Path(prefix)
+            for libdir in ("lib", "lib64"):
+                lib_candidates.extend([
+                    base / libdir / "libmpi.so",
+                    base / libdir / "libmpich.so",
+                ])
+        libs = _probe_linked_rdma_libs(lib_candidates)
+        return {
+            **parsed,
+            "flavour": "mpich",
+            "prefix": prefix,
+            "probe_tool": tool,
+            "linked_ucx": libs["linked_ucx"],
+            "linked_rdma_libs": libs["linked_rdma_libs"],
+        }
+
+    return None
+
+
+def mpi_ucx_info(mpi_transport: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return the ``ucx_info`` path belonging to the UCX this MPI links, if any."""
+    if not isinstance(mpi_transport, dict):
+        return None
+    if mpi_transport.get("status") != "ok" or not mpi_transport.get("uses_ucx"):
+        return None
+    linked = mpi_transport.get("linked_ucx")
+    if isinstance(linked, dict) and linked.get("ucx_info"):
+        return str(linked["ucx_info"])
+    return None
 
 
 def ucx_device_status(
@@ -621,6 +924,8 @@ def net_collect_reasons(
     hosts: Optional[Iterable[str]] = None,
     launch_nodes: Optional[int] = None,
     form: Optional[str] = None,
+    ucx_info: Optional[str] = None,
+    mpi_transport: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Why a multi-node launch must collect its hosts' net facts first.
 
@@ -629,8 +934,10 @@ def net_collect_reasons(
     can't be read: neither has per-node facts). ``hosts_not_in_graph``:
     some launch hosts (or, before the hosts are known, more nodes than the
     graph saw) have no facts. ``graph_predates_ucx_verification``: the data
-    pick's RDMA device was never checked with UCX. A person's override of
-    both roles needs no facts. Empty when the graph covers the launch.
+    pick's RDMA device was never checked with UCX. ``mpi_ucx_changed``: the
+    selected MPI links a different ``ucx_info`` than the graph checked. A
+    person's override of both roles needs no facts. Empty when the graph
+    covers the launch.
     """
     if not net or not (net.get("collected_on") or net.get("override")):
         if not net and form == NET_LEGACY_FORM:
@@ -650,8 +957,34 @@ def net_collect_reasons(
             reasons.append("hosts_not_in_graph")
     elif launch_nodes is not None and launch_nodes > len(graph_hosts):
         reasons.append("hosts_not_in_graph")
-    if "data" not in override and predates_ucx_verification(net):
-        reasons.append("graph_predates_ucx_verification")
+    skip_ucx_check = (
+        isinstance(mpi_transport, dict)
+        and mpi_transport.get("status") == "ok"
+        and not mpi_transport.get("uses_ucx")
+    )
+    if "data" not in override and not skip_ucx_check:
+        if predates_ucx_verification(net):
+            reasons.append("graph_predates_ucx_verification")
+        elif ucx_info and hosts is not None:
+            data_cidr = ((net.get("selected") or {}).get("data") or {}).get("cidr")
+            target = os.path.abspath(ucx_info)
+            if data_cidr:
+                nodes = net.get("nodes") or {}
+                for host in hosts:
+                    short = _short(host)
+                    node = nodes.get(short) or nodes.get(host) or {}
+                    iface = next(
+                        (i for i in node.get("interfaces") or [] if i.get("cidr") == data_cidr),
+                        None,
+                    )
+                    if not iface or not iface.get("rdma_device"):
+                        continue
+                    if "ACTIVE" not in str(iface.get("rdma_port_state") or ""):
+                        continue
+                    recorded = (node.get("ucx") or {}).get("ucx_info")
+                    if recorded != target:
+                        reasons.append("mpi_ucx_changed")
+                        break
     return reasons
 
 
@@ -928,6 +1261,7 @@ def apply_launch_network(
     *,
     launcher_env: Dict[str, Any],
     rank_env: Dict[str, Any],
+    mpi_transport: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Apply a choice in place; settings the caller already made win."""
     if not choice:
@@ -935,7 +1269,14 @@ def apply_launch_network(
     withheld = []
     data = choice.get("data") or {}
     from_override = (choice.get("sources") or {}).get("data") == "override"
-    if flavour != "cray" and data.get("ucx_device") and not from_override:
+    mpi_without_ucx = (
+        isinstance(mpi_transport, dict)
+        and mpi_transport.get("status") == "ok"
+        and not mpi_transport.get("uses_ucx")
+    )
+    if mpi_without_ucx and data.get("ucx_device") and not from_override:
+        choice = dict(choice, data={k: v for k, v in data.items() if k != "ucx_device"})
+    elif flavour != "cray" and data.get("ucx_device") and not from_override:
         if not data.get("ucx_verified"):
             # A graph collected before JARVIS asked UCX itself: the device
             # may exist in sysfs yet be one this UCX cannot drive.
@@ -984,7 +1325,7 @@ def apply_launch_network(
         applied["args"][key] = value
     ucx_excluded = None
     unusable = choice.get("ucx_unusable") or {}
-    if flavour == "openmpi" and unusable:
+    if flavour == "openmpi" and unusable and not mpi_without_ucx:
         # UCX cannot use the data network's RDMA device on these hosts: keep
         # Open MPI's UCX components (pml and osc both open UCX) off, so every
         # rank runs ob1/TCP on the data CIDR set above instead of a UCX that
@@ -1009,6 +1350,8 @@ def apply_launch_network(
         record["withheld"] = withheld
     if ucx_excluded:
         record["ucx_excluded"] = ucx_excluded
+    if mpi_transport:
+        record["mpi_transport"] = mpi_transport
     record.update({"flavour": flavour, "applied": applied, "kept_from_caller": kept})
     if record.get("hosts_not_in_graph"):
         record["hosts_not_in_graph_check"] = classify_hosts_not_in_graph(

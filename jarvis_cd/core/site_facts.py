@@ -301,6 +301,122 @@ def _node_interface(net: Dict[str, Any], host: str, cidr: str) -> Optional[Dict[
     return None
 
 
+def _format_mpi_components(mpi_transport: Dict[str, Any]) -> str:
+    components = mpi_transport.get("components")
+    if isinstance(components, dict):
+        parts = []
+        for fw in ("pml", "btl", "osc", "mtl"):
+            names = components.get(fw) or []
+            if names:
+                parts.append(f"{fw}: {', '.join(names)}")
+        if parts:
+            return "; ".join(parts)
+    device = mpi_transport.get("device")
+    if device:
+        return f"device: {device}"
+    return "no RDMA transport components"
+
+
+def _site_rdma_mpi_candidates(
+    current_prefix: Optional[str], *, limit: int = 5
+) -> List[Dict[str, Any]]:
+    """Cheaply check ``site-prep.json`` for alternative MPIs with RDMA support."""
+    from jarvis_cd.util.network import probe_mpi_transport
+
+    spack_root = os.environ.get("JARVIS_SPACK_ROOT")
+    if not spack_root:
+        return []
+    prep_path = Path(spack_root).expanduser() / "site-prep.json"
+    try:
+        prep = json.loads(prep_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    seen = {os.path.realpath(current_prefix)} if current_prefix else set()
+    candidates: List[Dict[str, Any]] = []
+    entries: List[Tuple[str, Dict[str, Any]]] = []
+    for item in prep.get("module_mpis") or []:
+        if isinstance(item, dict):
+            entries.append(("module", item))
+    for item in prep.get("installed_mpis") or []:
+        if isinstance(item, dict):
+            entries.append(("spack", item))
+    probed = 0
+    for source, item in entries:
+        if probed >= limit:
+            break
+        prefix = item.get("prefix")
+        if not prefix or not os.path.isdir(prefix):
+            continue
+        real = os.path.realpath(prefix)
+        if real in seen:
+            continue
+        seen.add(real)
+        flavour = mpi_flavour(item.get("name"))
+        if not flavour:
+            continue
+        probed += 1
+        info = probe_mpi_transport(flavour, prefix)
+        if info and info.get("status") == "ok" and info.get("rdma_capable"):
+            entry: Dict[str, Any] = {
+                "source": source,
+                "name": item.get("name"),
+                "version": item.get("version"),
+                "prefix": prefix,
+                "rdma_transports": info.get("rdma_transports") or [],
+            }
+            if item.get("module"):
+                entry["module"] = item["module"]
+            if item.get("hash"):
+                entry["hash"] = item["hash"]
+            candidates.append(entry)
+    return candidates
+
+
+def _mpi_rdma_options(
+    flavour: Optional[str], mpi_transport: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Real choices when an active RDMA port exists but the MPI lacks RDMA transport."""
+    site_candidates = _site_rdma_mpi_candidates(mpi_transport.get("prefix"))
+    if site_candidates:
+        reuse_detail = (
+            "Reuse one of the site MPIs or modules already built with RDMA "
+            "support (listed in candidates) instead of rebuilding."
+        )
+    else:
+        reuse_detail = (
+            "Reuse a site MPI or module that includes UCX/RDMA if the resource "
+            "graph or site modules provide one."
+        )
+    example_spec = (
+        "mpich netmod=ucx" if flavour == "mpich" else "openmpi fabrics=ucx"
+    )
+    return [
+        {
+            "choice": "keep_tcp",
+            "label": "Keep TCP with the current MPI",
+            "detail": (
+                "Correct, slower; confirm this choice with "
+                "`jarvis rg facts answer <issue_id> --value accept --reason <why>`."
+            ),
+        },
+        {
+            "choice": "reuse_site_mpi",
+            "label": "Reuse a site MPI or module with UCX/RDMA",
+            "detail": reuse_detail,
+            **({"candidates": site_candidates} if site_candidates else {}),
+        },
+        {
+            "choice": "build_mpi_with_ucx",
+            "label": "Build an MPI with UCX through Spack",
+            "detail": (
+                f"Build an RDMA-capable MPI through Spack (for example "
+                f"`{example_spec}`) and reinstall the pipeline against it."
+            ),
+            "example_spec": example_spec,
+        },
+    ]
+
+
 def net_launch_reasons(
     net: Dict[str, Any],
     *,
@@ -308,6 +424,7 @@ def net_launch_reasons(
     launch_nodes: Optional[int] = None,
     hosts_check: Optional[Dict[str, Any]] = None,
     launch_hosts: Optional[Sequence[str]] = None,
+    mpi_transport: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """The deterministic uncertainty rules for the MPI launch network.
 
@@ -378,14 +495,24 @@ def net_launch_reasons(
                 "MPICH and Intel MPI take a name and would get none; Open MPI "
                 "takes the CIDR and is unaffected", names=names)
 
+    mpi_known = isinstance(mpi_transport, dict) and mpi_transport.get("status") == "ok"
+    mpi_lacks_rdma = mpi_known and not (mpi_transport or {}).get("rdma_capable")
+    mpi_uses_ucx = (not mpi_known) or bool((mpi_transport or {}).get("uses_ucx"))
+
     network = by_cidr.get((data or {}).get("cidr"))
     if network is not None:
         states, ucx_hosts = {}, {}
+        active_ports: List[str] = []
         for host in scope_hosts:
             interface = _node_interface(net, host, network["cidr"]) or {}
             if not interface.get("rdma_device"):
                 continue
-            states[host] = interface.get("rdma_port_state") or "unknown"
+            port_state = interface.get("rdma_port_state") or "unknown"
+            states[host] = port_state
+            if "ACTIVE" in str(port_state):
+                port_label = interface.get("rdma_port") or interface.get("rdma_device")
+                if port_label and port_label not in active_ports:
+                    active_ports.append(str(port_label))
             status = interface.get("ucx_status")
             if status and status not in ("usable", "port_not_active"):
                 ucx = ((net.get("nodes") or {}).get(host) or {}).get("ucx") or {}
@@ -413,7 +540,42 @@ def net_launch_reasons(
                     "the run will use standard TCP networking instead (correct, but slower)."
                 ),
                 port_states=states)
-        if ucx_hosts:
+        if mpi_lacks_rdma and active_ports:
+            assert mpi_transport is not None
+            prefix_label = mpi_transport.get("prefix") or (flavour or "MPI")
+            comp_summary = _format_mpi_components(mpi_transport)
+            rdma_label = ", ".join(active_ports)
+            mpi_evidence: Dict[str, Any] = {
+                "flavour": mpi_transport.get("flavour") or flavour,
+                "prefix": mpi_transport.get("prefix"),
+                "probe_tool": mpi_transport.get("probe_tool"),
+                "rdma_transports": [],
+                "linked_rdma_libs": list(mpi_transport.get("linked_rdma_libs") or []),
+            }
+            if mpi_transport.get("components") is not None:
+                mpi_evidence["components"] = mpi_transport["components"]
+            if mpi_transport.get("device") is not None:
+                mpi_evidence["device"] = mpi_transport["device"]
+            add("mpi_no_rdma_transport", ADVISORY, ("data",),
+                f"data {network['cidr']} has an active RDMA port ({rdma_label}), "
+                f"but the selected {flavour or 'MPI'} build ({prefix_label}) has no "
+                f"RDMA transport ({comp_summary}), so the run uses TCP",
+                "the run uses TCP on the data network instead of RDMA: correct, but "
+                "slower. Keep TCP, reuse a site MPI or module built with UCX/RDMA, "
+                "or build an MPI with UCX through Spack.",
+                person_message=(
+                    "The cluster has an active RDMA interconnect, but the selected MPI "
+                    "build was compiled without RDMA/UCX support; the run will use TCP "
+                    "(correct, but slower)."
+                ),
+                rdma_device=rdma_label,
+                mpi=mpi_evidence,
+                options=_mpi_rdma_options(flavour, mpi_transport))
+        elif ucx_hosts and mpi_uses_ucx:
+            linked_ucx = ((mpi_transport or {}).get("linked_ucx") or {}).get("ucx_info")
+            extra_ucx = (
+                f" (the selected MPI links {linked_ucx})" if linked_ucx else ""
+            )
             add("ucx_device_unusable", ADVISORY, ("data",),
                 f"data {network['cidr']} has an RDMA device whose port is ACTIVE, "
                 "but UCX on " + ", ".join(sorted(ucx_hosts)) + " cannot use it "
@@ -421,14 +583,16 @@ def net_launch_reasons(
                 + "), so UCX_NET_DEVICES is not set",
                 "the run uses TCP instead of RDMA: correct, but slower." + ompi_tcp
                 + " If the MPI uses a different UCX than the ucx_info checked, set "
-                f"{UCX_INFO_ENVIRONMENT} to its ucx_info and re-collect",
+                f"{UCX_INFO_ENVIRONMENT} to its ucx_info and re-collect" + extra_ucx,
                 person_message=(
                     "High-speed RDMA networking could not be verified on every node; "
                     "the run will use standard TCP networking instead (correct, but slower)."
                 ),
-                ucx=ucx_hosts)
+                ucx=ucx_hosts,
+                **({"mpi_ucx_info": linked_ucx} if linked_ucx else {}))
 
     if "data" not in override_roles and (hosts_check is None and flavour != "cray"
+                                         and mpi_uses_ucx
                                          and predates_ucx_verification(net)):
         device = (data or {}).get("ucx_device") or (data or {}).get("rdma_device")
         add("device_unverified", ADVISORY, ("data",),
@@ -498,7 +662,8 @@ def net_launch_reasons(
 
 
 def _evidence(net: Dict[str, Any], flavour: Optional[str],
-              reasons: Sequence[Dict[str, Any]], covers_launch: bool) -> Dict[str, Any]:
+              reasons: Sequence[Dict[str, Any]], covers_launch: bool,
+              mpi_transport: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     # Raw facts only, so a check before submit (flavour often unknown) and
     # the launch agree. The launch's host names are not a site fact; only
     # whether the graph covers them is. ``reasons`` stays out of the digest
@@ -525,7 +690,7 @@ def _evidence(net: Dict[str, Any], flavour: Optional[str],
             ucx = node["ucx"]
             nodes[host]["ucx"] = {"status": ucx.get("status"), "ucx_info": ucx.get("ucx_info"),
                                   "rdma_devices": ucx.get("rdma_devices") or {}}
-    return {
+    document: Dict[str, Any] = {
         "fact": NET_LAUNCH,
         "flavour_needs_names": flavour in ("mpich", "intel"),
         "graph_covers_launch": covers_launch,
@@ -537,9 +702,27 @@ def _evidence(net: Dict[str, Any], flavour: Optional[str],
         ),
         "nodes": nodes,
     }
+    if isinstance(mpi_transport, dict) and mpi_transport.get("status") == "ok":
+        mpi_ev: Dict[str, Any] = {
+            "flavour": mpi_transport.get("flavour"),
+            "prefix": mpi_transport.get("prefix"),
+            "rdma_capable": bool(mpi_transport.get("rdma_capable")),
+            "uses_ucx": bool(mpi_transport.get("uses_ucx")),
+            "rdma_transports": list(mpi_transport.get("rdma_transports") or []),
+        }
+        if mpi_transport.get("components") is not None:
+            mpi_ev["components"] = mpi_transport["components"]
+        if mpi_transport.get("device") is not None:
+            mpi_ev["device"] = mpi_transport["device"]
+        document["mpi_transport"] = mpi_ev
+    return document
 
 
-def _net_probes(net: Dict[str, Any], reasons: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _net_probes(
+    net: Dict[str, Any],
+    reasons: Sequence[Dict[str, Any]],
+    mpi_transport: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     codes = {reason["code"] for reason in reasons}
     interfaces = sorted({
         name for network in _ranked(net)[:3]
@@ -554,8 +737,24 @@ def _net_probes(net: Dict[str, Any], reasons: Sequence[Dict[str, Any]]) -> List[
     for name in interfaces:
         probes.append({"command": f"cat /sys/class/net/{name}/speed /sys/class/net/{name}/operstate",
                        "on": "each launch node", "why": f"link speed and state of {name}"})
+    if "mpi_no_rdma_transport" in codes:
+        prefix = (mpi_transport or {}).get("prefix")
+        tool = (mpi_transport or {}).get("probe_tool")
+        flavour = (mpi_transport or {}).get("flavour")
+        if tool:
+            cmd = f"{tool} --parsable" if flavour == "openmpi" else tool
+            probes.append({"command": cmd, "on": "login or launch node",
+                           "why": "which transports this MPI build was compiled with"})
+        if prefix:
+            probes.append({"command": f"ldd {prefix}/lib/libmpi.so",
+                           "on": "login or launch node",
+                           "why": "whether libmpi links UCX (libucp), libfabric, or libibverbs"})
+        probes.append({"command": "module avail; spack find -v mpi",
+                       "on": "login node",
+                       "why": "whether a site module or Spack MPI built with UCX/RDMA is available"})
     if (codes & {"rdma_not_active", "ucx_device_unusable", "device_unverified"}
-            or any(n.get("rdma_device") for n in _ranked(net))):
+            or ("mpi_no_rdma_transport" not in codes
+                and any(n.get("rdma_device") for n in _ranked(net)))):
         probes.append({"command": "ibv_devinfo", "on": "each launch node",
                        "why": "RDMA port state (PORT_ACTIVE) and link layer"})
         probes.append({"command": "ucx_info -d", "on": "one launch node",
@@ -616,19 +815,23 @@ def net_launch_issue(
     hosts_check: Optional[Dict[str, Any]] = None,
     stage: str = "check",
     launch_hosts: Optional[Sequence[str]] = None,
+    mpi_transport: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate ``net.launch``: ``{issue, reasons, resolved_by_override, evidence_digest}``."""
     result: Dict[str, Any] = {"fact": NET_LAUNCH, "issue": None, "reasons": [],
                               "resolved_by_override": [], "evidence_digest": None}
     if not net:
         return result
-    all_reasons = net_launch_reasons(net, flavour=flavour, launch_nodes=launch_nodes,
-                                     hosts_check=hosts_check, launch_hosts=launch_hosts)
+    all_reasons = net_launch_reasons(
+        net, flavour=flavour, launch_nodes=launch_nodes,
+        hosts_check=hosts_check, launch_hosts=launch_hosts,
+        mpi_transport=mpi_transport,
+    )
     if hosts_check is not None:
         covers = not hosts_check.get("hosts")
     else:
         covers = launch_nodes is None or launch_nodes <= len(net.get("collected_on") or [])
-    evidence = _evidence(net, flavour, all_reasons, covers)
+    evidence = _evidence(net, flavour, all_reasons, covers, mpi_transport=mpi_transport)
     digest = evidence_digest(evidence)
     result["evidence_digest"] = digest
     overridden = set(_override_roles(net))
@@ -680,7 +883,7 @@ def net_launch_issue(
                 "flavour": flavour,
                 "consequence_if_wrong": [r["consequence"] for r in reasons],
             },
-            "probes": _net_probes(net, reasons),
+            "probes": _net_probes(net, reasons, mpi_transport=mpi_transport),
             "answer": {
                 "field": field,
                 "values": [
@@ -765,6 +968,7 @@ def site_fact_report(
     stage: str = "check",
     record: bool = True,
     launch_hosts: Optional[Sequence[str]] = None,
+    mpi_transport: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate every site fact; drop questions a recorded answer covers."""
     store = SiteFactStore(resource_graph_file)
@@ -780,7 +984,8 @@ def site_fact_report(
     }
     evaluated = net_launch_issue(net, flavour=flavour, launch_nodes=launch_nodes,
                                  hosts_check=hosts_check, stage=stage,
-                                 launch_hosts=launch_hosts)
+                                 launch_hosts=launch_hosts,
+                                 mpi_transport=mpi_transport)
     if evaluated["resolved_by_override"]:
         document["resolved_by_override"].append(
             {"fact": NET_LAUNCH, "reasons": evaluated["resolved_by_override"],
@@ -820,6 +1025,9 @@ def site_fact_report(
                 store.record_asked(issue, {
                     "fact": NET_LAUNCH, "flavour": flavour, "launch_nodes": launch_nodes,
                     "hosts_check": hosts_check, "stage": stage,
+                    **({"mpi_prefix": mpi_transport.get("prefix"),
+                        "mpi_transport": mpi_transport}
+                       if isinstance(mpi_transport, dict) else {}),
                 })
     document["blocking"] = any(item.get("blocking") for item in document["issues"])
     return document
@@ -895,10 +1103,18 @@ def answer_site_fact(
     if fact != NET_LAUNCH:
         raise _refuse("site_fact_unknown", f"unknown site fact {fact!r}", fact=fact)
     net = manager.resource_graph.net
+    mpi_transport = inputs.get("mpi_transport")
+    if inputs.get("mpi_prefix") and inputs.get("flavour"):
+        from jarvis_cd.util.network import probe_mpi_transport
+
+        reprobed = probe_mpi_transport(inputs.get("flavour"), inputs.get("mpi_prefix"))
+        if reprobed is not None:
+            mpi_transport = reprobed
     current = net_launch_issue(net, flavour=inputs.get("flavour"),
                                launch_nodes=inputs.get("launch_nodes"),
                                hosts_check=inputs.get("hosts_check"),
-                               stage=inputs.get("stage") or "check")
+                               stage=inputs.get("stage") or "check",
+                               mpi_transport=mpi_transport)
     if current["evidence_digest"] != issue["details"]["evidence_digest"]:
         raise _refuse(
             "site_fact_answer_stale",
@@ -968,12 +1184,14 @@ def answer_site_facts_file(manager: Any, path: Path, *, set_by: Optional[str] = 
 
 
 def show_site_facts(manager: Any, *, nodes: Optional[int] = None,
-                    flavour: Optional[str] = None) -> Dict[str, Any]:
+                    flavour: Optional[str] = None,
+                    mpi_prefix: Optional[str] = None) -> Dict[str, Any]:
     """``rg facts show``: evaluate the graph's site facts for a launch shape.
 
     ``nodes`` defaults to the number of hosts the net was collected on;
     ``flavour`` (openmpi, mpich, intel, cray) defaults to unknown, which
-    reports name-sensitive cases as advisory.
+    reports name-sensitive cases as advisory. ``mpi_prefix`` (or
+    ``$JARVIS_MPI_PREFIX``) probes that MPI build's own transport support.
     """
     net = manager.resource_graph.net
     graph_file = store_graph_file(manager.jarvis)
@@ -983,10 +1201,17 @@ def show_site_facts(manager: Any, *, nodes: Optional[int] = None,
                 "issues": [], "confirmed": [], "resolved_by_override": [],
                 "blocking": False, "net_present": False,
                 "net_issue": manager._net_missing_issue()}
+    resolved_flavour = mpi_flavour(flavour) if flavour else None
+    resolved_prefix = mpi_prefix or os.environ.get("JARVIS_MPI_PREFIX") or None
+    mpi_transport = None
+    if resolved_flavour and resolved_prefix:
+        from jarvis_cd.util.network import probe_mpi_transport
+
+        mpi_transport = probe_mpi_transport(resolved_flavour, resolved_prefix)
     report = site_fact_report(
-        graph_file, net, flavour=mpi_flavour(flavour) if flavour else None,
+        graph_file, net, flavour=resolved_flavour,
         launch_nodes=nodes if nodes else len(net.get("collected_on") or []),
-        stage="check")
+        stage="check", mpi_transport=mpi_transport)
     report["answers"] = SiteFactStore(graph_file).answers()
     return report
 
@@ -1017,23 +1242,40 @@ def forget_site_fact(manager: Any, fact: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-def _pipeline_flavour(ppl: Any) -> Optional[str]:
-    explicit = os.environ.get("JARVIS_MPI_FLAVOUR")
-    if explicit:
-        return mpi_flavour(explicit)
+def _pipeline_mpi(ppl: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(flavour, prefix)`` for the pipeline's selected MPI."""
+    ppl_env = getattr(ppl, "env", None) or {}
+    explicit_flavour = os.environ.get("JARVIS_MPI_FLAVOUR")
+    flavour = (
+        mpi_flavour(explicit_flavour) if explicit_flavour
+        else mpi_flavour(ppl_env.get("JARVIS_MPI_NAME") or ppl_env.get("JARVIS_MPI_TYPE"))
+    )
+    prefix = ppl_env.get("JARVIS_MPI_PREFIX") or os.environ.get("JARVIS_MPI_PREFIX") or None
+    if flavour and prefix:
+        return flavour, str(prefix)
     try:
         from jarvis_cd.core.installer import read_last_install
 
         last = read_last_install(ppl) or {}
     except Exception:
-        return None
-    flavours = {
-        mpi_flavour((entry.get("mpi") or {}).get("name"))
+        return flavour, str(prefix) if prefix else None
+    mpis = [
+        entry["mpi"]
         for entry in (last.get("packages") or {}).values()
-        if isinstance(entry, dict) and entry.get("mpi")
-    }
-    flavours.discard(None)
-    return flavours.pop() if len(flavours) == 1 else None
+        if isinstance(entry, dict) and isinstance(entry.get("mpi"), dict)
+    ]
+    if not flavour:
+        flavours = {mpi_flavour(m.get("name")) for m in mpis}
+        flavours.discard(None)
+        flavour = flavours.pop() if len(flavours) == 1 else None
+    if not prefix:
+        prefixes = {str(m["prefix"]) for m in mpis if m.get("prefix")}
+        prefix = prefixes.pop() if len(prefixes) == 1 else None
+    return flavour, str(prefix) if prefix else None
+
+
+def _pipeline_flavour(ppl: Any) -> Optional[str]:
+    return _pipeline_mpi(ppl)[0]
 
 
 def _net_plan(net: Optional[Dict[str, Any]], launch_nodes: int,
@@ -1125,9 +1367,12 @@ def pipeline_site_facts(ppl: Any, *, launch_nodes: Optional[int]) -> Optional[Di
 
     if network_disabled(getattr(ppl, "env", None), os.environ):
         return None
-    flavour = _pipeline_flavour(ppl)
+    flavour, mpi_prefix = _pipeline_mpi(ppl)
     if flavour == "cray":
         return None  # Cray MPICH picks the network itself; JARVIS sets nothing
+    from jarvis_cd.util.network import probe_mpi_transport
+
+    mpi_transport = probe_mpi_transport(flavour, mpi_prefix, env=getattr(ppl, "env", None))
     net_status = net_section_status()
     net = net_status["net"]
     plan = _net_plan(net, launch_nodes, form=net_status["form"])
@@ -1139,7 +1384,8 @@ def pipeline_site_facts(ppl: Any, *, launch_nodes: Optional[int]) -> Optional[Di
                 "confirmed": [], "resolved_by_override": [], "blocking": False,
                 "net_present": False, "net_form": net_status["form"], "net_plan": plan}
     report = site_fact_report(store_graph_file(), net, flavour=flavour,
-                              launch_nodes=launch_nodes, stage="check")
+                              launch_nodes=launch_nodes, stage="check",
+                              mpi_transport=mpi_transport)
     report["net_present"] = True
     report["net_plan"] = plan
     return report
@@ -1147,7 +1393,8 @@ def pipeline_site_facts(ppl: Any, *, launch_nodes: Optional[int]) -> Optional[Di
 
 def launch_site_facts(flavour: str, net: Optional[Dict[str, Any]],
                       record: Dict[str, Any], *,
-                      collected: bool = False) -> Optional[Dict[str, Any]]:
+                      collected: bool = False,
+                      mpi_transport: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Site facts for one MPI launch, from its applied network record.
 
     ``collected``: this launch collected the facts itself, so no check saw
@@ -1157,12 +1404,14 @@ def launch_site_facts(flavour: str, net: Optional[Dict[str, Any]],
         return None
     hosts_check = dict(record.get("hosts_not_in_graph_check") or {"severity": "info", "hosts": []})
     hosts_check["withheld"] = list(record.get("withheld") or [])
+    effective_transport = mpi_transport if mpi_transport is not None else record.get("mpi_transport")
     return site_fact_report(
         store_graph_file(), net, flavour=mpi_flavour(flavour),
         launch_nodes=len(record.get("hosts") or []),
         hosts_check=hosts_check,
         stage="launch_collected" if collected else "launch",
         launch_hosts=list(record.get("hosts") or []),
+        mpi_transport=effective_transport,
     )
 
 
@@ -1258,8 +1507,9 @@ SITE_FACTS_FILE = "site-facts.json"
 RECORD_SITE_FACTS_BUDGET = 24_000
 _SLIM_DETAILS = ("schema_version", "fact", "severity", "blocking", "stage",
                  "evidence_digest", "pick", "answer", "previous_answer", "previous_reason")
-_SLIM_REASON = ("code", "severity", "roles", "message", "consequence", "plan",
-                "hosts", "setting", "value", "cause")
+_SLIM_REASON = ("code", "severity", "roles", "message", "consequence",
+                "person_message", "plan", "hosts", "setting", "value", "cause",
+                "rdma_device", "mpi", "options")
 _SLIM_CANDIDATE = ("value", "cidr", "kind", "speed_mbps", "rank", "picked_as", "usable")
 _MINIMAL_ISSUE = ("schema_version", "issue_id", "kind", "subject", "field", "severity",
                   "blocking", "reason_codes", "supersedes", "previous_reason", "remedy")

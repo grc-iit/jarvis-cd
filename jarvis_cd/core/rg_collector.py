@@ -382,7 +382,11 @@ class ResourceGraphCLI(ArgParse):
 
 
 def collector_command(
-    *, net_only: bool = False, benchmark: bool = True, duration: int = 25
+    *,
+    net_only: bool = False,
+    benchmark: bool = True,
+    duration: int = 25,
+    ucx_info: Optional[str] = None,
 ) -> str:
     """The shell command that runs this collector on any node of the cluster.
 
@@ -399,11 +403,11 @@ def collector_command(
         "env",
         f"PYTHONPATH={shlex.quote(str(package_root))}",
     ]
-    # Every node checks UCX with the ucx_info this (job) environment resolves,
-    # not whatever a bare remote shell finds on its PATH.
-    ucx_info = os.environ.get("JARVIS_UCX_INFO") or shutil.which("ucx_info")
-    if ucx_info:
-        parts.append(f"JARVIS_UCX_INFO={shlex.quote(os.path.abspath(ucx_info))}")
+    # Every node checks UCX with the explicit override, else the MPI's own
+    # linked ucx_info, else whatever ucx_info this (job) environment resolves.
+    resolved_ucx = os.environ.get("JARVIS_UCX_INFO") or ucx_info or shutil.which("ucx_info")
+    if resolved_ucx:
+        parts.append(f"JARVIS_UCX_INFO={shlex.quote(os.path.abspath(resolved_ucx))}")
     parts += [
         shlex.quote(os.path.abspath(sys.executable)),
         "-m",
@@ -418,7 +422,12 @@ def collector_command(
     return " ".join(parts)
 
 
-def collect_net_facts(hosts: List[str], *, ssh_port: Optional[int] = None) -> Dict[str, Any]:
+def collect_net_facts(
+    hosts: List[str],
+    *,
+    ssh_port: Optional[int] = None,
+    ucx_info: Optional[str] = None,
+) -> Dict[str, Any]:
     """Run the net-only collector on ``hosts`` (this node locally, others by ssh).
 
     Returns ``{"facts": {host: net facts}, "failures": {host: failure}}``.
@@ -426,7 +435,7 @@ def collect_net_facts(hosts: List[str], *, ssh_port: Optional[int] = None) -> Di
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    cmd = collector_command(net_only=True)
+    cmd = collector_command(net_only=True, ucx_info=ucx_info)
     me = socket.gethostname()
     local = {"localhost", "127.0.0.1", me, me.split(".", 1)[0]}
     facts: Dict[str, Dict[str, Any]] = {}
