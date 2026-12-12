@@ -18,8 +18,8 @@ still counts. Nodes a previous install job of this pipeline already built (a
 timed-out or failed attempt; Spack keeps them) are not counted again and are
 reported as ``already_built``.
 
-When anything is unmeasured (a node never built here, a check never timed, a
-non-Spack install), the time is the install partition's MaxTime. MaxTime comes
+When anything is unmeasured (a node never built here, a check or install never
+timed at this site), the time is the install partition's MaxTime. MaxTime comes
 from the scheduler (Slurm ``scontrol show partition -o``; the resource graph
 does not record partition limits). A measured estimate longer than MaxTime is
 capped at it. Either way the document says the build may take more than one
@@ -310,11 +310,12 @@ def install_estimate(ppl, *, install_check: bool,
     for method, pkg_defs in sorted(groups.items()):
         if method == "spack":
             continue
+        phase = "check" if install_check else "install"
         for pkg_def in pkg_defs:
+            est = placement.estimate_method(method, phase, pkg_def, costs)
             packages.append({"pkg_id": str(pkg_def.get("pkg_id")), "method": method,
-                             "phase": "check" if install_check else "install",
-                             "seconds": None,
-                             "basis": f"unmeasured: JARVIS does not time {method} installs"})
+                             "phase": phase, "seconds": est["seconds"],
+                             "basis": est["basis"]})
     unknown = [item["pkg_id"] for item in packages if item["seconds"] is None]
     total = None if unknown else round(sum(float(item["seconds"]) for item in packages), 1)
     return {"seconds": total, "human": _human(total), "known": not unknown,

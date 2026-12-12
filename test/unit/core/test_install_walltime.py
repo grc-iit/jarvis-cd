@@ -399,3 +399,77 @@ def test_an_install_longer_than_max_time_is_submitted_at_max_time(tmp_path, monk
     estimate = shape["time_estimate"]
     assert estimate["capped_at_max_time"] and estimate["may_take_more_than_one_job"]
     assert "more than one job" in estimate["note"]
+
+
+def test_non_spack_check_and_install_are_timed_and_sized_separately(site):
+    from jarvis_cd.core.installer import _record_method_install_costs
+
+    site_pkg = {
+        "pkg_id": "pv",
+        "pkg_type": "clio_jarvis.pvserver",
+        "config": {"install_method": "site", "install_modules": ["paraview/5.13"]},
+    }
+    decisions = site.path / "install" / "decisions.yaml"
+    context = SimpleNamespace(
+        decisions_path=decisions,
+        log=lambda _text: None,
+        site_load_seconds={"pv": 12.5},
+    )
+
+    def _resolve_site(install_check: bool):
+        with patch("jarvis_cd.core.installer.Installer.get_installers",
+                   return_value={"site": [site_pkg]}), \
+                patch.object(walltime, "slurm_partitions", return_value=PARTITIONS):
+            return walltime.resolve(_ppl([site_pkg]), provider="slurm",
+                                    partition="long", install_check=install_check)
+
+    # First check is unmeasured -> partition MaxTime
+    first = _resolve_site(install_check=True)
+    assert first["source"] == "partition_max_time"
+    assert first["time"] == "2-00:00:00"
+    assert "never checked at this site" in first["estimate"]["packages"][0]["basis"]
+
+    # Record check duration (includes site_load_seconds from verify_site_choices)
+    _record_method_install_costs(
+        "site", [site_pkg], "check", 1.5, {"status": "satisfied"}, context)
+
+    # Second check is sized; full install is still unmeasured
+    second = _resolve_site(install_check=True)
+    assert second["source"] == "jarvis_estimate"
+    assert second["needed_seconds"] == 614.0
+    assert second["time"] == "00:20:00"
+    assert "prior site check of clio_jarvis.pvserver at this site" in (
+        second["estimate"]["packages"][0]["basis"])
+
+    first_install = _resolve_site(install_check=False)
+    assert first_install["source"] == "partition_max_time"
+    assert "never installed at this site" in (
+        first_install["estimate"]["packages"][0]["basis"])
+
+    # Record full install duration -> full install is now sized separately
+    _record_method_install_costs(
+        "site", [site_pkg], "install", 30.0, {"status": "satisfied"}, context)
+    second_install = _resolve_site(install_check=False)
+    assert second_install["source"] == "jarvis_estimate"
+    assert second_install["needed_seconds"] == 630.0
+    assert second_install["time"] == "00:20:00"
+    assert "prior site install of clio_jarvis.pvserver at this site" in (
+        second_install["estimate"]["packages"][0]["basis"])
+
+    # Non-completed statuses do not record costs
+    pip_pkg = {"pkg_id": "py", "pkg_type": "x.pyapp",
+               "config": {"install_method": "pip", "install_query": "numpy"}}
+    _record_method_install_costs(
+        "pip", [pip_pkg], "check", 5.0, {"status": "unchecked"}, context)
+    _record_method_install_costs(
+        "pip", [pip_pkg], "install", 5.0, {"status": "needs_decision"}, context)
+    with patch("jarvis_cd.core.installer.Installer.get_installers",
+               return_value={"pip": [pip_pkg]}), \
+            patch.object(walltime, "slurm_partitions", return_value=PARTITIONS):
+        pip_check = walltime.resolve(_ppl([pip_pkg]), provider="slurm",
+                                     partition="long", install_check=True)
+        pip_inst = walltime.resolve(_ppl([pip_pkg]), provider="slurm",
+                                    partition="long", install_check=False)
+    assert pip_check["source"] == "partition_max_time"
+    assert pip_inst["source"] == "partition_max_time"
+
