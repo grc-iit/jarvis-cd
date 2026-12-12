@@ -65,6 +65,7 @@ import json
 import os
 import re
 import shlex
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1739,6 +1740,11 @@ def _site_loads(context) -> Dict[str, Any]:
     return _context_dict(context, "site_loads")
 
 
+def _site_load_seconds(context) -> Dict[str, float]:
+    """pkg_id -> wall seconds spent loading its site copy in ``verify_site_choices``."""
+    return _context_dict(context, "site_load_seconds")
+
+
 def _needs(query: str, site_mpi_entry: Mapping[str, Any]) -> Needs:
     site_key = str(site_mpi_entry.get("candidate_key") or "")
     return parse_needs(query, site_mpi_entry.get("constraint"),
@@ -2134,6 +2140,7 @@ def verify_site_choices(ppl, context, skip: Sequence[str] = ()) -> Dict[str, Any
     if plan_only_active():
         return summary
     loads = _site_loads(context)
+    load_seconds = _site_load_seconds(context)
     for pkg_def in list(getattr(ppl, "packages", []) or []):
         key = pkg_key(pkg_def)
         if key in skip:
@@ -2141,9 +2148,12 @@ def verify_site_choices(ppl, context, skip: Sequence[str] = ()) -> Dict[str, Any
         if Installer._resolve_install_method(ppl, dict(pkg_def)) != METHOD:
             continue
         site = site_of(pkg_def)
+        started = time.monotonic()
         delta, failure = load_site(site, context, [key])
+        elapsed = round(time.monotonic() - started, 3)
         if delta is not None:
             loads[key] = delta
+            load_seconds[key] = elapsed
             summary["packages"][key] = {"status": "loads", "choice": site.get("constraint")}
             continue
         assert failure is not None

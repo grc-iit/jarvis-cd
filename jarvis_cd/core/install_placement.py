@@ -523,8 +523,22 @@ def read_costs(path: Path) -> Dict[str, Dict[str, Any]]:
     return {str(k): dict(v) for k, v in (packages or {}).items() if isinstance(v, dict)}
 
 
+def package_cost_name(pkg_def: Mapping[str, Any]) -> str:
+    """Stable package name used for non-Spack entries in ``install-costs.json``."""
+    raw = str(pkg_def.get("pkg_type") or pkg_def.get("pkg_id")
+              or pkg_def.get("pkg_name") or "pkg").strip().lower()
+    return raw or "pkg"
+
+
+def package_cost_key(method: str, pkg_def: Mapping[str, Any]) -> str:
+    """The ``install-costs.json`` key for a package under ``method``."""
+    if method == "spack":
+        return spec_name(pkg_def)
+    return f"{method}:{package_cost_name(pkg_def)}"
+
+
 def record_costs(path: Path, updates: Mapping[str, Mapping[str, Any]]) -> None:
-    """Merge measured seconds per Spack package into ``install-costs.json``."""
+    """Merge measured seconds per package into ``install-costs.json``."""
     if not updates:
         return
     from jarvis_cd.core.spack_install import _atomic_write_text, _file_lock
@@ -616,6 +630,34 @@ def estimate(phase: str, name: str, costs: Mapping[str, Mapping[str, Any]],
         "short_up_to_seconds": threshold,
         "basis": basis,
         **({"unmeasured": unmeasured} if unmeasured else {}),
+    }
+
+
+def estimate_method(method: str, phase: str, pkg_def: Mapping[str, Any],
+                    costs: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Measured seconds and basis for a non-Spack package's check or install."""
+    key = package_cost_key(method, pkg_def)
+    name = package_cost_name(pkg_def)
+    prior = dict(costs.get(key) or {})
+    seconds: Optional[float] = None
+    if phase == "check":
+        if prior.get("check_seconds") is not None:
+            seconds = round(float(prior["check_seconds"]), 1)
+            basis = (f"prior {method} check of {name} at this site "
+                     f"({prior.get('check_host')}, {prior.get('checked_at')})")
+        else:
+            basis = f"unmeasured: {name} ({method}) was never checked at this site"
+    else:
+        if prior.get("install_seconds") is not None:
+            seconds = round(float(prior["install_seconds"]), 1)
+            basis = (f"prior {method} install of {name} at this site "
+                     f"({prior.get('install_host')}, {prior.get('installed_at')})")
+        else:
+            basis = f"unmeasured: {name} ({method}) was never installed at this site"
+    return {
+        "seconds": seconds,
+        "human": _human(seconds),
+        "basis": basis,
     }
 
 
