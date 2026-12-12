@@ -210,7 +210,7 @@ scheduler's. `metadata.component_states` in the record says where it is
 path as `component_states`.
 
 ```json
-{"schema_version":"jarvis.job.v1","component":"viz","package":"builtin.paraview","state":"running","hosts":["comp-13","comp-14","comp-15","comp-16"],"at":"2026-11-22T20:07:39.510460Z","reason":"service ready"}
+{"schema_version":"jarvis.job.v1","component":"viz","package":"builtin.paraview","state":"running","hosts":["comp-13","comp-14","comp-15","comp-16"],"at":"2026-11-22T20:07:39.510460Z","clock":"comp-13","reason":"service ready"}
 ```
 
 | Field | Content |
@@ -219,7 +219,8 @@ path as `component_states`.
 | `package` | the package type, e.g. `builtin.paraview`, or `jarvis.install` |
 | `state` | `waiting`, `starting`, `running`, `done`, `failed` or `cancelled` |
 | `hosts` | the nodes the component got: the allocation hostfile narrowed by its `host_slice`. `null` while the job is queued |
-| `at` | UTC timestamp |
+| `at` | UTC timestamp, read from `clock`'s clock |
+| `clock` | the host that wrote the line, whose clock `at` is: the submitting host (often a login node) for `ppl submit`'s `queued` lines, the job's node for the run's. Hosts' clocks can be minutes apart, so compare `at` only between lines with the same `clock`; line order is the order the lines were appended |
 | `reason` | why, when there is one: `queued`, `service ready`, `returned`, `stopped`, `stopped after the last step (after_steps)`, `not started`, a package failure as `<ExceptionType>: <message> (at <file>:<line> in <function>)` (the innermost frame in the package's own directory; the full traceback goes to the job's stdout log), or `execution <state>: <error>` |
 
 The transitions:
