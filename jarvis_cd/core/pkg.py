@@ -1468,7 +1468,14 @@ class Pkg:
         """
         Stop the package.
         Called during pipeline stop operations.
-        Override this method in package implementations.
+        Override this method in package implementations when the application
+        supports a graceful stop.
+
+        An empty ``stop()`` (containing only a docstring, ``pass``, ``...``,
+        or bare ``return`` / ``return None``) asks the application nothing and
+        counts as no declared stop: ``jarvis execution stop`` falls back to
+        scheduler cancellation immediately rather than waiting
+        ``scheduler.stop_wait``.
 
         When the application ends on its own after this asks it to (a file it
         polls, a signal it handles at its next step), call

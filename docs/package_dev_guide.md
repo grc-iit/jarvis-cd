@@ -1106,6 +1106,11 @@ def start(self):
 **Purpose**: Stop the package  
 **Called**: During `jarvis ppl run` and `jarvis ppl stop`
 
+An empty `stop()` (only a docstring, `pass`, `...`, or bare `return`) asks
+the application nothing and does not count as a declared graceful stop:
+`jarvis execution stop` falls back to scheduler cancellation immediately
+instead of waiting `scheduler.stop_wait`.
+
 ```python
 def stop(self):
     """Stop the package"""

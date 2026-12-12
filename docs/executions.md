@@ -129,7 +129,7 @@ terminal record is returned unchanged. In Python they are
 | Command | Scheduler action | Final state |
 |---------|------------------|-------------|
 | `execution cancel` | PSI/J `executor.cancel(job)` (Slurm: `scancel -Q <job>`) | `canceled`, unless the job had already reached another terminal state |
-| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, waits up to `scheduler.stop_wait` (default 120 s) for the pipeline to end on its own, signals it only if it has not, then reaps it | `completed` after a clean stop, `failed` if `ppl stop` failed; a job that has not started, or whose pipeline has no package declaring its own `stop()`, is cancelled instead (`canceled`) |
+| `execution stop` | writes the execution's `stop-request` file; the job entry runs `jarvis ppl stop`, waits up to `scheduler.stop_wait` (default 120 s) for the pipeline to end on its own, signals it only if it has not, then reaps it | `completed` after a clean stop, `failed` if `ppl stop` failed; a job that has not started, or whose pipeline has no package declaring a non-empty `stop()`, is cancelled instead (`canceled`) |
 
 These commands record their work in the execution's `metadata`:
 
@@ -140,8 +140,13 @@ These commands record their work in the execution's `metadata`:
   record's cluster, which may come from `SLURM_CLUSTER_NAME`), the exact
   `command` (for stop, `["jarvis-stop-request", <path>]`) and the
   scheduler's `result`. A stop also records `declared_stop`, the pipeline
-  packages with a `stop()` of their own (a `RouteApp` asks its
-  `deploy_mode` delegate). A `failed` request does not affect finalization.
+  packages with a non-empty `stop()` of their own (a `RouteApp` asks its
+  `deploy_mode` delegate). An empty-bodied `stop()` (only a docstring,
+  `pass`, `...`, or bare `return` / `return None`) asks the application
+  nothing and does not count as declared; if that leaves `declared_stop`
+  empty, `stop_request.reason` names those packages and says their `stop()`
+  is empty and asks the application nothing. A `failed` request does not
+  affect finalization.
 - `termination`: written by the job entry on a stop request or a TERM. It holds `reason`
   (`stop_request`, `cancel_request` or `scheduler` for a time limit or an
   external `scancel`), `signal`, `received_at`, `stopped_at`,
