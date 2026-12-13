@@ -1033,7 +1033,8 @@ def write_stop_request(execution_root: Path) -> Path:
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return _write_atomic(
         Path(execution_root) / STOP_REQUEST_NAME,
-        json.dumps({"requested_at": stamp, "requested_on": socket.gethostname()}) + "\n",
+        json.dumps({"requested_at": stamp, "requested_on": socket.gethostname()})
+        + "\n",
     )
 
 
@@ -1166,7 +1167,7 @@ _SLURM_CAUSES = {
 _PSIJ_FINAL = frozenset({"COMPLETED", "FAILED", "CANCELED"})
 
 
-def _slurm_columns(stdout: str, native_id: str) -> Optional[Tuple[str, str]]:
+def _slurm_columns(stdout: str, native_id: str) -> Optional[Tuple[str, Optional[str]]]:
     """The job's ``StateCompact`` and ``Reason`` from PSI/J's own squeue output."""
     for line in stdout.splitlines()[1:]:
         columns = line.split()
