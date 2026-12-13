@@ -350,8 +350,12 @@ def test_relay_local_psij_plan_submit_run_and_artifacts(
     artifacts = _parse_last_json(art_proc.stdout)
     assert artifacts["schema_version"] == "jarvis.execution.artifacts.v1"
     assert artifacts["execution_id"] == execution_id
-    artifact_ids = {item["artifact_id"] for item in artifacts["artifacts"]}
-    assert {"stdout", "stderr"}.issubset(artifact_ids)
+    assert len(artifacts["artifacts"]) >= 2
+    assert all(
+        item["artifact_id"].startswith("art_")
+        and item["schema_version"] == "jarvis.artifact.v1"
+        for item in artifacts["artifacts"]
+    )
 
 
 def test_relay_local_psij_execution_stop_and_cancel(

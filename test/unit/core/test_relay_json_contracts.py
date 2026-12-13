@@ -18,7 +18,6 @@ Cross-checked against ``clio-relay`` develop ``fe642787`` (``src/clio_relay/jarv
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 import stat
@@ -34,7 +33,7 @@ import yaml
 from jarvis_cd.core import cpu_topology as cpu_topology_mod
 from jarvis_cd.core import graph_proposals
 from jarvis_cd.core.config import Jarvis
-from jarvis_cd.core.execution import ExecutionRecord, ExecutionStore
+from jarvis_cd.core.execution import ExecutionStore
 from jarvis_cd.core.queues import LIMIT_KEYS, NODE_KEYS, finish_limits
 from jarvis_cd.core.spack_install import (
     BUILD_REFUSED_EXIT_CODE,
@@ -78,14 +77,37 @@ SITE_GRAPH_TEXT = textwrap.dedent(
     - mount: /scratch
       avail: 1T
     net:
-    - domain: eth0
-      fabric: 10.0.0.0/24
-      provider: tcp
-      shared: true
-    - domain: ib0
-      fabric: 10.1.0.0/24
-      provider: verbs
-      shared: true
+      schema_version: jarvis.net.v2
+      collected_on:
+      - node1
+      fabrics:
+      - cidr: 10.0.0.0/24
+        interface: eth0
+        interfaces: [eth0]
+        kind: ethernet
+        speed_mbps: 10000
+        nodes: [node1]
+        reaches_all: true
+        usable: true
+      selected:
+        data:
+          cidr: 10.0.0.0/24
+          interface: eth0
+          kind: ethernet
+        control:
+          cidr: 10.0.0.0/24
+          interface: eth0
+          kind: ethernet
+      nodes:
+        node1:
+          control_addrs: [10.0.0.1]
+          interfaces:
+          - name: eth0
+            cidr: 10.0.0.0/24
+            addr: 10.0.0.1
+            kind: ethernet
+            speed_mbps: 10000
+            state: up
     storage: {}
     """
 )
@@ -269,10 +291,10 @@ def test_resource_graph_readonly_isolation_and_cli_json(
         net_proc = _run_jarvis(["rg", "net", "show", "+json"], env=env, cwd=cwd)
         assert net_proc.returncode == 0, net_proc.stderr or net_proc.stdout
         net_doc = _parse_json(net_proc.stdout)
-        assert net_doc["form"] == "legacy_list"
         assert net_doc["graph_status"]["schema_version"] == "jarvis.graph-status.v1"
+        assert net_doc["effective"]["data"]["interface"] == "eth0"
 
-        # rg facts show +json (surfaces site_fact_uncertain for multi-fabric net)
+        # rg facts show +json (surfaces site_fact_uncertain when nodes > collected_on)
         facts_proc = _run_jarvis(
             ["rg", "facts", "show", "--nodes", "2", "--flavour", "openmpi", "+json"],
             env=env,
@@ -280,11 +302,11 @@ def test_resource_graph_readonly_isolation_and_cli_json(
         )
         assert facts_proc.returncode == 0, facts_proc.stderr or facts_proc.stdout
         facts_doc = _parse_json(facts_proc.stdout)
-        assert "questions" in facts_doc and "answers" in facts_doc
+        assert "issues" in facts_doc and "confirmed" in facts_doc
         uncertain = [
-            q for q in facts_doc["questions"] if q.get("kind") == "site_fact_uncertain"
+            q for q in facts_doc["issues"] if q.get("kind") == "site_fact_uncertain"
         ]
-        assert uncertain, f"expected site_fact_uncertain question, got: {facts_doc}"
+        assert uncertain, f"expected site_fact_uncertain issue, got: {facts_doc}"
 
         # rg facts answer <issue_id> --value accept --reason ... +json
         issue_id = uncertain[0]["issue_id"]
@@ -305,7 +327,7 @@ def test_resource_graph_readonly_isolation_and_cli_json(
         )
         assert ans_proc.returncode == 0, ans_proc.stderr or ans_proc.stdout
         ans_doc = _parse_json(ans_proc.stdout)
-        assert ans_doc.get("recorded") or ans_doc.get("fact")
+        assert ans_doc.get("recorded") or ans_doc.get("fact") or ans_doc.get("answers")
 
         # rg nodefacts show +json
         nf_proc = _run_jarvis(["rg", "nodefacts", "show", "+json"], env=env, cwd=cwd)
@@ -499,20 +521,11 @@ def test_execution_json_verbs_contract(isolated_env: Dict[str, Any]) -> None:
     ppl_dir = root / "config" / "pipelines" / "exec_contract_ppl"
     store = ExecutionStore(ppl_dir / "executions", "exec_contract_ppl")
     exec_id = "exec-contract-001"
-    record = dataclasses.replace(
-        ExecutionRecord.new(
-            execution_id=exec_id,
-            pipeline_id="exec_contract_ppl",
-            mode="scheduler",
-            scheduler_provider="local",
-        ),
-        scheduler_native_id="local-123",
-        state="completed",
-        submitted=True,
-        terminal=True,
-        return_code=0,
+    store.create(
+        exec_id,
+        mode="scheduler",
+        scheduler_provider="local",
     )
-    store.save(record)
 
     get_proc = _run_jarvis(
         ["execution", "get", exec_id, "--pipeline-id", "exec_contract_ppl", "+json"],
