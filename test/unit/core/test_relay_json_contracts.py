@@ -18,6 +18,7 @@ Cross-checked against ``clio-relay`` develop ``fe642787`` (``src/clio_relay/jarv
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat
@@ -268,7 +269,8 @@ def test_resource_graph_readonly_isolation_and_cli_json(
         net_proc = _run_jarvis(["rg", "net", "show", "+json"], env=env, cwd=cwd)
         assert net_proc.returncode == 0, net_proc.stderr or net_proc.stdout
         net_doc = _parse_json(net_proc.stdout)
-        assert "data" in net_doc and "control" in net_doc
+        assert net_doc["form"] == "legacy_list"
+        assert net_doc["graph_status"]["schema_version"] == "jarvis.graph-status.v1"
 
         # rg facts show +json (surfaces site_fact_uncertain for multi-fabric net)
         facts_proc = _run_jarvis(
@@ -456,7 +458,7 @@ def test_sizing_cpu_topology_sched_info_and_submit_plan(
     assert bad_plan.returncode == 5, bad_plan.stderr or bad_plan.stdout
     refusal = _parse_json(bad_plan.stdout)
     assert refusal["schema_version"] == "jarvis.refusal.v1"
-    assert refusal["kind"] == "submission_plan_changed"
+    assert refusal["issues"][0]["kind"] == "submission_plan_changed"
 
 
 # ---------------------------------------------------------------------------
@@ -497,17 +499,19 @@ def test_execution_json_verbs_contract(isolated_env: Dict[str, Any]) -> None:
     ppl_dir = root / "config" / "pipelines" / "exec_contract_ppl"
     store = ExecutionStore(ppl_dir / "executions", "exec_contract_ppl")
     exec_id = "exec-contract-001"
-    record = ExecutionRecord.new(
-        execution_id=exec_id,
-        pipeline_id="exec_contract_ppl",
-        mode="scheduler",
-        scheduler_provider="local",
+    record = dataclasses.replace(
+        ExecutionRecord.new(
+            execution_id=exec_id,
+            pipeline_id="exec_contract_ppl",
+            mode="scheduler",
+            scheduler_provider="local",
+        ),
+        scheduler_native_id="local-123",
+        state="completed",
+        submitted=True,
+        terminal=True,
+        return_code=0,
     )
-    record.scheduler_native_id = "local-123"
-    record.state = "completed"
-    record.submitted = True
-    record.terminal = True
-    record.return_code = 0
     store.save(record)
 
     get_proc = _run_jarvis(
@@ -697,8 +701,9 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
 
     assert err.exit_code == INSTALL_FAILED_EXIT_CODE == 6
     doc6 = err.to_dict()
-    assert doc6["schema_version"] == "jarvis.failure.v1"
+    assert doc6["schema_version"] == "jarvis.install-report.v1"
     assert doc6["exit_code"] == 6
+    assert doc6["issues"][0]["failure_schema"] == "jarvis.failure.v1"
     assert Path(doc6["issues_path"]) == ctx.issues_path
     lines = [
         json.loads(line)
@@ -707,4 +712,5 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
     ]
     assert len(lines) == 1
     assert lines[0]["kind"] == "failure"
+    assert lines[0]["failure_schema"] == "jarvis.failure.v1"
     assert lines[0]["settings"][0]["key"] == "install_tmpdir"

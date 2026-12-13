@@ -285,7 +285,7 @@ def test_relay_local_psij_plan_submit_run_and_artifacts(
     assert bad_proc.returncode == 5, bad_proc.stderr or bad_proc.stdout
     refusal = _parse_last_json(bad_proc.stdout)
     assert refusal["schema_version"] == "jarvis.refusal.v1"
-    assert refusal["kind"] == "submission_plan_changed"
+    assert refusal["issues"][0]["kind"] == "submission_plan_changed"
 
     # 3. Bound submit via real PSI/J local JobExecutor
     submit_proc = _run_jarvis(
