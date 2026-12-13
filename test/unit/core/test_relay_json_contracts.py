@@ -518,8 +518,9 @@ def test_execution_json_verbs_contract(isolated_env: Dict[str, Any]) -> None:
         == 0
     )
 
-    ppl_dir = root / "config" / "pipelines" / "exec_contract_ppl"
-    store = ExecutionStore(ppl_dir / "executions", "exec_contract_ppl")
+    store = ExecutionStore(
+        root / "shared" / "exec_contract_ppl" / "executions", "exec_contract_ppl"
+    )
     exec_id = "exec-contract-001"
     store.create(
         exec_id,
