@@ -898,9 +898,12 @@ class Pkg:
             },
             {
                 "name": "install_query",
-                "msg": "Package spec consumed by the installer (a spack "
-                "spec, pip requirements, conda package specs, or the "
-                "container image to pull).",
+                "msg": "Package spec consumed by the installer (a Spack "
+                "spec such as 'name@1.3+variant' for spack/site, pip "
+                "requirements for pip, conda specs for conda, or a "
+                "container image reference for container). Site-copy choice "
+                "ids ('spack:/<hash>', 'module:<name>', 'graph:<name>@<ver>') "
+                "belong in answers.json, not install_query.",
                 "type": str,
                 "default": "",
             },
@@ -1165,6 +1168,15 @@ class Pkg:
 
         # Update configuration with provided parameters
         self.update_config(kwargs, rebuild=False)
+
+        # Reject unreadable install_query values before running package _configure
+        from jarvis_cd.core.install_query import validate_package_install_queries
+
+        validate_package_install_queries(
+            self.config,
+            subject=self.pkg_id or self.__class__.__name__,
+            base_deploy_mode=getattr(self.pipeline, "base_deploy_mode", None),
+        )
 
         # Print hostfile being used
         hostfile = self.get_hostfile()
