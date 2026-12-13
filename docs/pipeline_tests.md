@@ -268,7 +268,9 @@ The thing to install is named by **`install_query`** (the legacy alias
 | `pip`            | one or more pip requirements             | find-first into a venv at `<jarvis root>/envs/pip/<install_env or pipeline>` (or `$JARVIS_INSTALL_ENV_DIR/pip/<install_env or env>`); its `bin` goes first on `PATH` |
 | `conda`          | conda package specs                      | find-first into an env at `<jarvis root>/envs/conda/<install_env or pipeline>` (or `$JARVIS_INSTALL_ENV_DIR/conda/...`), from `install_channels` |
 | `container`      | the image to pull (or empty: built from the package Dockerfiles) | find-first: reuse the image if the engine has it, else pull or build it |
-| `site`           | (unused) the copy is `install_site`, set by a `site_copy` answer, or `install_modules` | load the site's copy (`module load`, or `spack load` with the site Spack) into the run's env; nothing is built, see [Site copies](#site-copies-before-a-spack-build-site_copy) |
+| `site`           | a Spack spec when searching/matching a site copy (or empty when `install_site` / `install_modules` already names the copy). Site-copy choice ids (`spack:/<hash>`, `module:<name>`, `graph:<name>@<ver>`) are `answers.json` / `decisions.yaml` values, not `install_query` values | load the site's copy (`module load`, or `spack load` with the site Spack) into the run's env; nothing is built, see [Site copies](#site-copies-before-a-spack-build-site_copy) |
+
+JARVIS validates `install_query` (and `install_methods[*].query`) against the package's `install_method` at configure, YAML load, `ppl check`, and install time. An unreadable query is refused immediately (`install_query_invalid`, exit 5) with the query text, the unreadable part, and what that `install_method` accepts, without running site search or asking a `site_copy` question.
 
 Every method has a check (`jarvis ppl install +check`) that reports what is
 missing as `not_installed` without installing, and an install that builds
@@ -907,7 +909,10 @@ fitting copy: one from the resource graph first, then a module, then a site
 Spack install, newest version first. When no copy fits, `recommended` is
 `spack_build`, and `recommendation_reason` says why each copy doesn't fit.
 
-The answer is a candidate `id` or `constraint`. It is recorded per package
+The answer is a candidate `id` or `constraint` (a site-copy choice id such
+as `spack:/<hash>`, `module:<name>`, or `graph:<name>@<ver>`; these are
+choice ids for `answers.json` and `decisions.yaml`, not `install_query`
+values). It is recorded per package
 in `decisions.yaml`, with `candidate_id`, the `needs` it answered and the
 chosen copy, and later runs replay it without searching again. A changed
 query or site MPI makes a new question, which carries `supersedes`. Choosing

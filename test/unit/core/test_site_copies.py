@@ -1007,5 +1007,85 @@ class TestResourceGraphSoftware(unittest.TestCase):
             self.assertEqual(loaded.software, graph.software)
 
 
+class TestInstallQueryValidation(_Case):
+    def test_unreadable_spack_and_site_queries_fail_before_search(self):
+        from jarvis_cd.core.install_query import validate_install_query
+        from jarvis_cd.core.issues import EXIT_REFUSED, InstallQueryInvalid
+
+        for method in ('site', 'spack'):
+            for query, bad_part in [
+                ('spack:/dy77wrb', ':/dy77wrb'),
+                ('module:openmpi', ':openmpi'),
+                ('graph:x@1.0', ':x@1.0'),
+                ('@1.3', '@1.3'),
+                ('zlib ^', '^'),
+                ('zlib@1.3 extra', 'extra'),
+            ]:
+                with self.assertRaises(InstallQueryInvalid) as caught:
+                    validate_install_query(query, method, subject='app')
+                err = caught.exception
+                self.assertEqual(err.exit_code, EXIT_REFUSED)
+                self.assertEqual(err.issues[0]['kind'], 'install_query_invalid')
+                self.assertIn(query, str(err))
+                self.assertIn(bad_part, str(err))
+                self.assertIn(method, str(err))
+                if method == 'site':
+                    self.assertIn('answers.json', str(err))
+
+        with self.assertRaises(InstallQueryInvalid):
+            sc.spec_root('spack:/dy77wrb')
+        with self.assertRaises(InstallQueryInvalid):
+            sc.parse_needs('spack:/dy77wrb')
+
+    def test_valid_spack_queries_still_parse(self):
+        self.assertEqual(sc.spec_root('zlib@1.3'), (None, 'zlib'))
+        needs = sc.parse_needs('zlib@1.3')
+        self.assertEqual(needs.root.name, 'zlib')
+        self.assertEqual(needs.root.versions, ['1.3'])
+        self.assertEqual(needs.root.unparsed, [])
+        self.assertEqual(sc.spec_root('clio.xcompact3d@5.0+clio'), ('clio', 'xcompact3d'))
+
+    def test_installer_refuses_unreadable_query_without_searching_site(self):
+        pkg = {
+            'pkg_type': 'builtin.bench',
+            'pkg_id': 'bench',
+            'pkg_name': 'bench',
+            'config': {'install_method': 'site', 'install_query': 'spack:/dy77wrb'},
+        }
+        ppl = FakePipeline(self.jarvis, [pkg])
+        with mock.patch.object(sc, 'find_site_copies',
+                               side_effect=AssertionError('must not search')):
+            with self.assertRaises(InstallFailed) as caught:
+                Installer.install_all(ppl, mode='check', context=self.context())
+        self.assertEqual(caught.exception.exit_code, 5)
+        self.assertEqual(caught.exception.issues[0]['kind'], 'failure')
+        self.assertIn('spack:/dy77wrb', caught.exception.issues[0]['error'])
+
+    def test_other_install_methods_and_install_methods_list_validate(self):
+        from jarvis_cd.core.install_query import (
+            validate_install_query,
+            validate_package_install_queries,
+        )
+        from jarvis_cd.core.issues import InstallQueryInvalid
+
+        validate_install_query('numpy>=1.26 scipy[extra]==1.13', 'pip')
+        validate_install_query('conda-forge::numpy>=1.26', 'conda')
+        validate_install_query('ghcr.io/grc-iit/jarvis:latest', 'container')
+
+        with self.assertRaises(InstallQueryInvalid):
+            validate_install_query('spack:/dy77wrb', 'pip')
+        with self.assertRaises(InstallQueryInvalid):
+            validate_install_query('spack:/dy77wrb', 'conda')
+        with self.assertRaises(InstallQueryInvalid):
+            validate_install_query('spack:/dy77wrb', 'container')
+        with self.assertRaises(InstallQueryInvalid):
+            validate_install_query('ubuntu:22.04 extra', 'container')
+        with self.assertRaises(InstallQueryInvalid):
+            validate_package_install_queries(
+                {'install_methods': [{'method': 'site', 'query': 'spack:/dy77wrb'}]},
+                subject='app',
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

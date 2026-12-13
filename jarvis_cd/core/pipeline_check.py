@@ -378,6 +378,19 @@ def _check_pipeline(ppl: Any) -> Dict[str, Any]:
                         },
                     )
                 )
+        from jarvis_cd.core.install_query import collect_package_install_query_errors
+
+        for query_error in collect_package_install_query_errors(
+            config,
+            subject=pkg_id,
+            base_deploy_mode=getattr(ppl, "base_deploy_mode", None),
+        ):
+            for issue in query_error.issues:
+                item = dict(issue)
+                if item.get("field"):
+                    item["field"] = f"{field}.{item['field']}"
+                errors.append(item)
+
         try:
             instance.check_config(dict(config))
         except ValueError as exc:

@@ -135,3 +135,64 @@ class RequiredConfigMissing(JarvisIssueError, ValueError):
             ),
         )
         super().__init__([issue])
+
+
+class InstallQueryInvalid(JarvisIssueError, ValueError):
+    """A package's ``install_query`` cannot be parsed for its ``install_method``.
+
+    Exits 5 (``EXIT_REFUSED``) with one typed ``install_query_invalid`` issue
+    naming the query text, the unreadable part, and what ``install_query``
+    accepts for that ``install_method``. Also subclasses ``ValueError`` so
+    low-level callers that catch ``ValueError`` keep working.
+    """
+
+    def __init__(
+        self,
+        *,
+        query: str,
+        unreadable: str,
+        install_method: str,
+        expected: str,
+        reason: str = "",
+        subject: str = "install_query",
+        field: str = "install_query",
+        remedy: Optional[str] = None,
+    ):
+        self.query = query
+        self.unreadable = unreadable
+        self.install_method = install_method
+        self.expected = expected
+        self.reason = reason
+        method_label = install_method or "spack"
+        part = f" (could not read {unreadable!r})" if unreadable else ""
+        why = f" {reason}" if reason else ""
+        prefix = f"{subject}: " if subject and subject != "install_query" else ""
+        message = (
+            f"{prefix}invalid {field} {query!r} for install_method={method_label!r}"
+            f"{part}.{why} Expected: {expected}"
+        )
+        issue = make_jarvis_issue(
+            kind="install_query_invalid",
+            subject=subject,
+            message=message,
+            identity={
+                "subject": subject,
+                "field": field,
+                "install_method": method_label,
+                "query": query,
+            },
+            field=field,
+            details={
+                "install_method": method_label,
+                "query": query,
+                "unreadable": unreadable,
+                "reason": reason,
+                "expected": expected,
+            },
+            remedy=remedy or (
+                f"Set {field} to a valid value for install_method={method_label!r}: "
+                f"{expected}"
+            ),
+        )
+        super().__init__([issue])
+

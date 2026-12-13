@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from jarvis_cd.util import stall as _stall
+from jarvis_cd.core.issues import InstallQueryInvalid
 from jarvis_cd.core.spack_install import (
     MPI_NAMES,
     Decisions,
@@ -229,26 +230,154 @@ def parse_requirement(text: str) -> Requirement:
     return req
 
 
+SPACK_QUERY_EXPECTED = (
+    "a Spack package spec such as 'name', 'name@1.3', or "
+    "'repo.name@5.0+variant ^dep@2'"
+)
+SITE_QUERY_EXPECTED = (
+    f"{SPACK_QUERY_EXPECTED} (site-copy choice ids like 'spack:/<hash>', "
+    "'module:<name>', or 'graph:<name>@<ver>' belong in answers.json, "
+    "not install_query)"
+)
+
+
+def _spack_expected(install_method: str) -> str:
+    return SITE_QUERY_EXPECTED if install_method == METHOD else SPACK_QUERY_EXPECTED
+
+
+def validate_spack_query(
+    query: str,
+    *,
+    install_method: str = SPACK_BUILD,
+    subject: str = "install_query",
+    field: str = "install_query",
+) -> Tuple[Requirement, Tuple[Requirement, ...]]:
+    """Parse and strictly validate a Spack spec query for ``spack`` or ``site``.
+
+    Raises :class:`~jarvis_cd.core.issues.InstallQueryInvalid` if the query
+    has unbalanced quotes, an empty root or ``^`` dependency segment, any
+    unreadable remainder (``Requirement.unparsed``), or no root package name.
+    """
+    raw = str(query or "")
+    expected = _spack_expected(install_method)
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        raise InstallQueryInvalid(
+            query=raw,
+            unreadable=raw.strip(),
+            install_method=install_method,
+            expected=expected,
+            reason=f"Shell quoting error: {exc}.",
+            subject=subject,
+            field=field,
+        ) from exc
+
+    text = " ".join(tokens).strip()
+    if not text:
+        return Requirement(), ()
+
+    segments = text.split("^")
+    root_text = segments[0].strip()
+    if not root_text:
+        raise InstallQueryInvalid(
+            query=raw,
+            unreadable=text,
+            install_method=install_method,
+            expected=expected,
+            reason="Missing root package spec before '^'.",
+            subject=subject,
+            field=field,
+        )
+    root = parse_requirement(root_text)
+    if root.unparsed:
+        raise InstallQueryInvalid(
+            query=raw,
+            unreadable=" ".join(root.unparsed),
+            install_method=install_method,
+            expected=expected,
+            subject=subject,
+            field=field,
+        )
+    if not root.name:
+        raise InstallQueryInvalid(
+            query=raw,
+            unreadable=root_text,
+            install_method=install_method,
+            expected=expected,
+            reason="Missing package name.",
+            subject=subject,
+            field=field,
+        )
+
+    deps: List[Requirement] = []
+    for segment in segments[1:]:
+        dep_text = segment.strip()
+        if not dep_text:
+            raise InstallQueryInvalid(
+                query=raw,
+                unreadable="^",
+                install_method=install_method,
+                expected=expected,
+                reason="Empty dependency spec after '^'.",
+                subject=subject,
+                field=field,
+            )
+        dep = parse_requirement(dep_text)
+        if dep.unparsed:
+            raise InstallQueryInvalid(
+                query=raw,
+                unreadable=" ".join(dep.unparsed),
+                install_method=install_method,
+                expected=expected,
+                subject=subject,
+                field=field,
+            )
+        if not dep.name and not dep.hash:
+            raise InstallQueryInvalid(
+                query=raw,
+                unreadable=dep_text,
+                install_method=install_method,
+                expected=expected,
+                reason="Dependency spec after '^' is missing a package name.",
+                subject=subject,
+                field=field,
+            )
+        deps.append(dep)
+    return root, tuple(deps)
+
+
 def spec_root(query: str) -> Tuple[Optional[str], Optional[str]]:
     """``(namespace, name)`` of a Spack query's root node (None where absent).
 
     ``semba.semba-fdtd@1.0 ^hdf5`` is ``("semba", "semba-fdtd")``; ``zlib``
-    is ``(None, "zlib")``.
+    is ``(None, "zlib")``. Raises :class:`InstallQueryInvalid` if a non-empty
+    query cannot be parsed cleanly as a Spack spec.
     """
-    try:
-        text = " ".join(shlex.split(query))
-    except ValueError:
-        text = query
-    root = parse_requirement(text.split("^")[0])
+    if not str(query or "").strip():
+        return None, None
+    root, _ = validate_spack_query(str(query), install_method=SPACK_BUILD)
     return root.namespace, root.name
 
 
 def parse_needs(query: str, site_mpi: Optional[str] = None,
-                site_mpi_prefix: Optional[str] = None) -> Needs:
-    """The query's root requirement and its ``^`` dependencies."""
-    segments = " ".join(shlex.split(query)).split("^")
-    root = parse_requirement(segments[0])
-    deps = [parse_requirement(segment) for segment in segments[1:] if segment.strip()]
+                site_mpi_prefix: Optional[str] = None, *,
+                install_method: str = SPACK_BUILD,
+                subject: str = "install_query") -> Needs:
+    """The query's root requirement and its ``^`` dependencies.
+
+    Raises :class:`InstallQueryInvalid` if a non-empty ``query`` cannot be
+    parsed cleanly as a Spack spec.
+    """
+    raw = str(query or "")
+    if raw.strip():
+        root, parsed_deps = validate_spack_query(
+            raw, install_method=install_method, subject=subject
+        )
+        deps = list(parsed_deps)
+    else:
+        root = Requirement()
+        deps = []
     mpi = None
     if site_mpi:
         parsed = parse_requirement(str(site_mpi).lstrip("^"))
@@ -1410,9 +1539,11 @@ def site_copy_issue(package: str, needs: Needs, copies: Sequence[Mapping[str, An
         evidence=list(searched),
         answerable=True,
         hint=("answers.json: {issue_id: '<candidate id or constraint>'} or {issue_id: "
-              "{constraint, answered_by, basis}}; the answer is recorded for this site "
-              "and package, and stands while its copy is found and fits the package's "
-              f"needs; `jarvis ppl install --forget {package}` asks again"),
+              "{constraint, answered_by, basis}} (choice ids like 'spack:/<hash>', "
+              "'module:<name>', or 'graph:<name>@<ver>' are site-copy choice ids for "
+              "answers.json, not install_query values); the answer is recorded for this "
+              "site and package, and stands while its copy is found and fits the "
+              f"package's needs; `jarvis ppl install --forget {package}` asks again"),
         identity_keys=[str(c["constraint"]) for c in candidates] + [f"needs:{needs.key()}"],
     )
     issue.update(

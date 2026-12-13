@@ -5595,6 +5595,14 @@ class Pipeline:
         # Validate that all required parameters have values (after applying config_args)
         self._validate_required_config(package_spec, package_entry["config"])
 
+        from jarvis_cd.core.install_query import validate_package_install_queries
+
+        validate_package_install_queries(
+            package_entry["config"],
+            subject=pkg_id,
+            base_deploy_mode=getattr(self, "base_deploy_mode", None),
+        )
+
         from jarvis_cd.core.pkg import Interceptor
 
         if isinstance(pkg_instance, Interceptor):
@@ -5706,6 +5714,8 @@ class Pipeline:
         pkg_instance.config = working_config
         pkg_def["config"] = original_config
 
+        from jarvis_cd.core.issues import JarvisIssueError
+
         argparse = pkg_instance.get_argparse()
         try:
             # The stored config already holds every earlier value, so a
@@ -5744,6 +5754,9 @@ class Pipeline:
             raise ValueError(
                 f"Invalid configuration arguments for package {pkg_id}{suffix}"
             ) from exc
+        except JarvisIssueError:
+            pkg_def["config"] = original_config
+            raise
         except Exception as exc:
             pkg_def["config"] = original_config
             raise ValueError(f"Failed to configure package {pkg_id}: {exc}") from exc
@@ -6547,6 +6560,14 @@ class Pipeline:
         # Defaults are collected without enforcing required arguments, so
         # check them here against what the pipeline actually gives.
         self._validate_required_config(pkg_type, merged_config, explicit_only=True)
+
+        from jarvis_cd.core.install_query import validate_package_install_queries
+
+        validate_package_install_queries(
+            merged_config,
+            subject=pkg_id,
+            base_deploy_mode=getattr(self, "base_deploy_mode", None),
+        )
 
         return {
             "pkg_type": pkg_type,

@@ -434,6 +434,10 @@ class ArgParse:
         try:
             return self._parse_command_args(cmd_name, remaining_args, require)
         except ValueError as e:
+            from jarvis_cd.core.issues import JarvisIssueError
+
+            if isinstance(e, JarvisIssueError):
+                raise
             self._print_param_error(str(e), cmd_name)
 
     def _parse_command_args(

@@ -133,7 +133,24 @@ class Installer(ABC):
         if mode not in ("install", "check"):
             raise ValueError("install mode must be 'install' or 'check'")
         from jarvis_cd.core import site_copies
+        from jarvis_cd.core.install_query import validate_package_install_queries
         from jarvis_cd.core.method_install import needs_method_choice, resolve_method_choices
+
+        base_deploy_mode = getattr(ppl, "base_deploy_mode", None)
+        for pkg_def in getattr(ppl, "packages", []) or []:
+            pkg_id = str(pkg_def.get("pkg_id") or pkg_def.get("pkg_name") or "pkg")
+            try:
+                validate_package_install_queries(
+                    pkg_def.get("config"),
+                    subject=pkg_id,
+                    base_deploy_mode=base_deploy_mode,
+                )
+            except JarvisIssueError as refused:
+                if context is None:
+                    raise
+                raise refusal_failure(
+                    context, refused, stage="install_query", packages=[pkg_id]
+                ) from refused
 
         started = time.monotonic()
         given_context = context is not None
