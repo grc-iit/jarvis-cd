@@ -523,8 +523,8 @@ class TestResolution(_Case):
         summary = self.resolve(ppl, self.context(), login=no_search, spack=no_search)
         self.assertEqual(summary['packages']['bench']['status'], 'recorded')
         self.assertEqual(ppl.packages[0]['config']['install_method'], 'site')
-        # different needs are a new question
-        ppl = FakePipeline(self.jarvis, [spack_pkg('ior@3.3 ^openmpi')])
+        # needs the recorded copy does not fit are a new question
+        ppl = FakePipeline(self.jarvis, [spack_pkg('ior@3.3 ^mpich')])
         context = self.context()
         self.resolve(ppl, context)
         self.assertEqual(context.issues[0]['supersedes'], issue_id)
@@ -1058,8 +1058,8 @@ class TestInstallQueryValidation(_Case):
             with self.assertRaises(InstallFailed) as caught:
                 Installer.install_all(ppl, mode='check', context=self.context())
         self.assertEqual(caught.exception.exit_code, 5)
-        self.assertEqual(caught.exception.issues[0]['kind'], 'failure')
-        self.assertIn('spack:/dy77wrb', caught.exception.issues[0]['error'])
+        self.assertEqual(caught.exception.issues[0]['kind'], 'install_query_invalid')
+        self.assertIn('spack:/dy77wrb', caught.exception.issues[0]['message'])
 
     def test_other_install_methods_and_install_methods_list_validate(self):
         from jarvis_cd.core.install_query import (

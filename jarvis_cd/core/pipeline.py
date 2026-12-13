@@ -5274,6 +5274,8 @@ class Pipeline:
             if record.mode == "direct":
                 self._execution_root = original_execution_root
                 self._execution_id = original_execution_id
+                self._started_instances = []
+                self._stopped_after_steps = set()
                 for name, value in original_execution_env.items():
                     if value is None:
                         self.env.pop(name, None)
