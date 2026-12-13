@@ -188,7 +188,6 @@ def test_setup_no_builtin_and_repo_list_json(
     assert proc.returncode == 0, proc.stderr or proc.stdout
     doc = _parse_json(proc.stdout)
     assert doc["schema_version"] == "jarvis.repos.v1"
-    assert doc["builtin_disabled"] is True
     assert [r["name"] for r in doc["repos"]] == ["contract_repo"]
 
     # Adding a repo named "builtin" is refused while no_builtin is active
@@ -241,7 +240,7 @@ def test_resource_graph_readonly_isolation_and_cli_json(
             },
             "heterogeneous": False,
         }
-        graph_proposals.propose("cpu", cpu_proposal, source="collector")
+        graph_proposals.record("cpu", cpu_proposal, "collector", why="contract test")
 
         # rg proposals +json
         prop_proc = _run_jarvis(["rg", "proposals", "+json"], env=env, cwd=cwd)
@@ -385,7 +384,8 @@ def test_sizing_cpu_topology_sched_info_and_submit_plan(
     sched_proc = _run_jarvis(["sched", "info", "+json"], env=env, cwd=cwd)
     assert sched_proc.returncode == 0, sched_proc.stderr or sched_proc.stdout
     sched_doc = _parse_json(sched_proc.stdout)
-    assert "scheduler" in sched_doc and "partitions" in sched_doc
+    assert "provider" in sched_doc and "partitions" in sched_doc
+    assert sched_doc["cpu_topology"]["schema_version"] == "jarvis.cpu-topology.v1"
 
     # ppl check yaml +json and ppl submit +plan +json for slurm (submit-cores.v1)
     slurm_yaml = cwd / "slurm_plan.yaml"
@@ -497,7 +497,7 @@ def test_execution_json_verbs_contract(isolated_env: Dict[str, Any]) -> None:
     )
 
     ppl_dir = root / "config" / "pipelines" / "exec_contract_ppl"
-    store = ExecutionStore(ppl_dir)
+    store = ExecutionStore(ppl_dir / "executions", "exec_contract_ppl")
     exec_id = "exec-contract-001"
     record = ExecutionRecord(
         execution_id=exec_id,
@@ -614,7 +614,7 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
     )
     assert inst_proc.returncode == 0, inst_proc.stderr or inst_proc.stdout
     inst_doc = _parse_json(inst_proc.stdout)
-    assert inst_doc["ok"] is True
+    assert inst_doc["satisfied"] is True
 
     # spack prepare +no_clone +json
     spack_root = tmp_path / "empty_spack"

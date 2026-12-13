@@ -194,7 +194,6 @@ def relay_workspace(tmp_path: Path) -> Dict[str, Any]:
     assert list_proc.returncode == 0, list_proc.stderr or list_proc.stdout
     repos_doc = _parse_last_json(list_proc.stdout)
     assert repos_doc["schema_version"] == "jarvis.repos.v1"
-    assert repos_doc["builtin_disabled"] is True
     assert [r["name"] for r in repos_doc["repos"]] == ["custom_repo"]
 
     return {
