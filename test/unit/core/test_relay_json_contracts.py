@@ -240,7 +240,7 @@ def test_resource_graph_readonly_isolation_and_cli_json(
             },
             "heterogeneous": False,
         }
-        graph_proposals.record("cpu", cpu_proposal, "collector", why="contract test")
+        graph_proposals.record("cpu", cpu_proposal, "collector", why="missing")
 
         # rg proposals +json
         prop_proc = _run_jarvis(["rg", "proposals", "+json"], env=env, cwd=cwd)
@@ -422,7 +422,6 @@ def test_sizing_cpu_topology_sched_info_and_submit_plan(
         [
             "ppl",
             "submit",
-            "yaml",
             str(slurm_yaml),
             "--execution-id",
             "plan-contract-001",
@@ -444,7 +443,6 @@ def test_sizing_cpu_topology_sched_info_and_submit_plan(
         [
             "ppl",
             "submit",
-            "yaml",
             str(slurm_yaml),
             "--execution-id",
             "plan-contract-001",
@@ -499,15 +497,17 @@ def test_execution_json_verbs_contract(isolated_env: Dict[str, Any]) -> None:
     ppl_dir = root / "config" / "pipelines" / "exec_contract_ppl"
     store = ExecutionStore(ppl_dir / "executions", "exec_contract_ppl")
     exec_id = "exec-contract-001"
-    record = ExecutionRecord(
+    record = ExecutionRecord.new(
         execution_id=exec_id,
         pipeline_id="exec_contract_ppl",
         mode="scheduler",
-        state="completed",
         scheduler_provider="local",
-        scheduler_native_id="local-123",
-        return_code=0,
     )
+    record.scheduler_native_id = "local-123"
+    record.state = "completed"
+    record.submitted = True
+    record.terminal = True
+    record.return_code = 0
     store.save(record)
 
     get_proc = _run_jarvis(
@@ -647,6 +647,7 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
                     {
                         "pkg_type": "contract_repo.contract_pkg",
                         "pkg_name": "app",
+                        "install_method": "spack",
                         "install_query": "spack:/dy77wrb",
                     }
                 ],

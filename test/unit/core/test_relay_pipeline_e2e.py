@@ -250,7 +250,6 @@ def test_relay_local_psij_plan_submit_run_and_artifacts(
         [
             "ppl",
             "submit",
-            "yaml",
             str(ppl_yaml),
             "--execution-id",
             execution_id,
@@ -273,7 +272,6 @@ def test_relay_local_psij_plan_submit_run_and_artifacts(
         [
             "ppl",
             "submit",
-            "yaml",
             str(ppl_yaml),
             "--execution-id",
             execution_id,
@@ -294,7 +292,6 @@ def test_relay_local_psij_plan_submit_run_and_artifacts(
         [
             "ppl",
             "submit",
-            "yaml",
             str(ppl_yaml),
             "--execution-id",
             execution_id,
@@ -378,7 +375,6 @@ def test_relay_local_psij_execution_stop_and_cancel(
         [
             "ppl",
             "submit",
-            "yaml",
             str(stop_yaml),
             "--execution-id",
             stop_id,
@@ -429,7 +425,6 @@ def test_relay_local_psij_execution_stop_and_cancel(
         [
             "ppl",
             "submit",
-            "yaml",
             str(cancel_yaml),
             "--execution-id",
             cancel_id,
