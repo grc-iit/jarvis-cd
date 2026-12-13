@@ -342,13 +342,12 @@ def test_exact_release_request_gates_artifact_build() -> None:
     assert "test/unit/core/test_artifact_spi.py" in WORKFLOW
     assert "test/unit/core/test_progress_spi.py" in WORKFLOW
     assert "test/unit/core/test_pipeline_coverage.py" in WORKFLOW
-    assert "test/unit/ci/test_live_ares_gray_scott_probe.py" in WORKFLOW
     for release_contract_test in (
         "test/unit/core/test_execution_cli.py",
         "test/unit/core/test_service_runtime.py",
         "test/unit/core/test_resource_graph_activation.py",
-        "test/unit/core/test_paraview_scene_v2.py",
-        "test/unit/core/test_paraview_service.py",
+        "test/unit/core/test_relay_pipeline_e2e.py",
+        "test/unit/core/test_relay_json_contracts.py",
     ):
         assert release_contract_test in WORKFLOW
     assert "test/unit/shell/test_local_exec.py" in WORKFLOW
