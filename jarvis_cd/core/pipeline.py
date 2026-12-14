@@ -2129,9 +2129,9 @@ class Pipeline:
     def get_execution(self, execution_id: str) -> ExecutionRecord:
         """Return the latest durable state for one exact execution identity.
 
-        A scheduler job that ended with a nonzero code also gets
-        ``metadata.scheduler_end`` once (``jarvis.scheduler.end.v1``): how the
-        scheduler itself says it ended, such as Slurm's ``TO``/``TimeLimit``.
+        A terminal scheduler job also gets ``metadata.scheduler_end`` once
+        (``jarvis.scheduler.end.v1``): how and when the scheduler itself says
+        it ended, such as Slurm's ``CD``/``TO``/``TimeLimit`` and ``EndTime``.
         """
         store = self._execution_store()
         record = store.get(execution_id)
@@ -2141,7 +2141,6 @@ class Pipeline:
             and record.submitted
             and record.scheduler_provider is not None
             and record.scheduler_native_id is not None
-            and record.return_code not in (None, 0)
             and "scheduler_end" not in record.metadata
         ):
             return self._record_scheduler_end(store, record)
@@ -2225,7 +2224,7 @@ class Pipeline:
         try:
             if state == record.state and not terminal:
                 return store.update(execution_id, metadata=metadata)
-            return store.update(
+            updated = store.update(
                 execution_id,
                 state=state,
                 terminal=terminal,
@@ -2233,6 +2232,9 @@ class Pipeline:
                 error=error,
                 metadata=metadata,
             )
+            if updated.terminal and "scheduler_end" not in updated.metadata:
+                return self._record_scheduler_end(store, updated)
+            return updated
         except ValueError:
             latest = store.get(execution_id)
             if latest.terminal:

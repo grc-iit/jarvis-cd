@@ -503,22 +503,182 @@ def _local_iso(text: str, fmt: str) -> Optional[str]:
         return None
 
 
-def _query_start(provider: str, job_id: str) -> Tuple[Optional[str], Optional[str]]:
+#: Slurm ``scontrol show job`` states where ``EndTime`` is the actual end, not
+#: the projected time-limit end.
+_SLURM_FINAL_STATES = frozenset({
+    "BOOT_FAIL", "BF",
+    "CANCELLED", "CA",
+    "COMPLETED", "CD",
+    "DEADLINE", "DL",
+    "FAILED", "F",
+    "NODE_FAIL", "NF",
+    "OUT_OF_MEMORY", "OOM",
+    "PREEMPTED", "PR",
+    "REVOKED", "RV",
+    "SPECIAL_EXIT", "SE",
+    "TIMEOUT", "TO",
+})
+
+_LSF_TIME_FORMATS: Tuple[str, ...] = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%a %b %d %H:%M:%S %Y",
+    "%b %d %H:%M:%S %Y",
+    "%b %d %H:%M %Y",
+)
+
+
+def _local_iso_any(text: str, formats: Tuple[str, ...]) -> Optional[str]:
+    for fmt in formats:
+        parsed = _local_iso(text, fmt)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _epoch_iso(text: str) -> Optional[str]:
+    try:
+        value = float(text.strip())
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return _iso_utc(datetime.fromtimestamp(value, tz=timezone.utc))
+
+
+def _query_job_times(
+    provider: str, job_id: str
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Query the scheduler for ``(started_at, ended_at, source, end_reason)``."""
     if provider == "slurm":
         shown, _ = run_query(["scontrol", "show", "job", "--oneliner", job_id])
-        if shown is not None and shown.returncode == 0:
-            match = re.search(r"(?:^|\s)StartTime=(\S+)", shown.stdout or "")
-            started = _local_iso(match.group(1), "%Y-%m-%dT%H:%M:%S") if match else None
-            if started:
-                return started, "scontrol"
-    elif provider == "pbs":
-        shown, _ = run_query(["qstat", "-f", job_id])
-        text = (shown.stdout or "") if shown is not None and shown.returncode == 0 else ""
-        match = re.search(r"^\s*stime\s*=\s*(.+?)\s*$", text, re.MULTILINE)
-        started = _local_iso(match.group(1), "%a %b %d %H:%M:%S %Y") if match else None
-        if started:
-            return started, "qstat"
+        if shown is None:
+            return None, None, None, "query_failed"
+        if shown.returncode != 0:
+            return None, None, None, "not_in_scheduler"
+        text = shown.stdout or ""
+        start_match = re.search(r"(?:^|\s)StartTime=(\S+)", text)
+        started = (
+            _local_iso(start_match.group(1), "%Y-%m-%dT%H:%M:%S")
+            if start_match
+            else None
+        )
+        state_match = re.search(r"(?:^|\s)JobState=(\S+)", text)
+        state = state_match.group(1).upper().rstrip("+") if state_match else ""
+        if state and state not in _SLURM_FINAL_STATES:
+            return started, None, "scontrol", "job_not_ended"
+        end_match = re.search(r"(?:^|\s)EndTime=(\S+)", text)
+        ended = (
+            _local_iso(end_match.group(1), "%Y-%m-%dT%H:%M:%S")
+            if end_match
+            else None
+        )
+        return started, ended, "scontrol", None if ended else "end_time_unknown"
+
+    if provider == "pbs":
+        shown, _ = run_query(["qstat", "-xf", job_id])
+        if shown is None or shown.returncode != 0:
+            fallback, _ = run_query(["qstat", "-f", job_id])
+            if fallback is not None:
+                shown = fallback
+        if shown is None:
+            return None, None, None, "query_failed"
+        if shown.returncode != 0:
+            return None, None, None, "not_in_scheduler"
+        text = shown.stdout or ""
+        start_match = re.search(r"^\s*stime\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+        started = (
+            _local_iso(start_match.group(1), "%a %b %d %H:%M:%S %Y")
+            if start_match
+            else None
+        )
+        state_match = re.search(r"^\s*job_state\s*=\s*(\S+)", text, re.MULTILINE)
+        state = state_match.group(1).upper() if state_match else ""
+        if state and state not in {"F", "C"}:
+            return started, None, "qstat", "job_not_ended"
+        end_match = re.search(
+            r"^\s*comp_time\s*=\s*(.+?)\s*$", text, re.MULTILINE
+        ) or re.search(r"^\s*mtime\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+        ended = (
+            _local_iso(end_match.group(1), "%a %b %d %H:%M:%S %Y")
+            if end_match
+            else None
+        )
+        return started, ended, "qstat", None if ended else "end_time_unknown"
+
+    if provider == "lsf":
+        shown, _ = run_query(
+            ["bjobs", "-json", "-o", "stat start_time finish_time", job_id]
+        )
+        if shown is None:
+            return None, None, None, "query_failed"
+        if shown.returncode != 0:
+            return None, None, None, "not_in_scheduler"
+        try:
+            payload = json.loads(shown.stdout or "{}")
+            records = payload.get("RECORDS") if isinstance(payload, dict) else None
+            record = records[0] if isinstance(records, list) and records else None
+        except ValueError:
+            record = None
+        if not isinstance(record, dict) or record.get("ERROR"):
+            return None, None, None, "not_in_scheduler"
+        started = _local_iso_any(
+            str(record.get("START_TIME") or ""), _LSF_TIME_FORMATS
+        )
+        stat = str(record.get("STAT") or "").strip().upper()
+        if stat and stat not in {"DONE", "EXIT"}:
+            return started, None, "bjobs", "job_not_ended"
+        ended = _local_iso_any(
+            str(record.get("FINISH_TIME") or ""), _LSF_TIME_FORMATS
+        )
+        return started, ended, "bjobs", None if ended else "end_time_unknown"
+
+    if provider == "flux":
+        shown, _ = run_query(
+            ["flux", "jobs", "-a", "-n", "-o", "{state} {t_run} {t_inactive}", job_id]
+        )
+        if shown is None:
+            return None, None, None, "query_failed"
+        if shown.returncode != 0:
+            return None, None, None, "not_in_scheduler"
+        parts = (shown.stdout or "").strip().split()
+        if len(parts) < 3:
+            return None, None, None, "not_in_scheduler"
+        state, t_run, t_inactive = parts[0].upper(), parts[1], parts[2]
+        started = _epoch_iso(t_run)
+        if state != "INACTIVE":
+            return started, None, "flux", "job_not_ended"
+        ended = _epoch_iso(t_inactive)
+        return started, ended, "flux", None if ended else "end_time_unknown"
+
+    return None, None, None, "unsupported_provider"
+
+
+def _query_start(provider: str, job_id: str) -> Tuple[Optional[str], Optional[str]]:
+    started, _ended, source, _reason = _query_job_times(provider, job_id)
+    if started and source:
+        return started, source
     return None, None
+
+
+def scheduler_job_end(provider: str, job_id: str) -> Dict[str, Optional[str]]:
+    """When the scheduler says ``job_id`` ended, or ``None`` with its reason.
+
+    Uses the same scheduler inspection path as :func:`scheduler_job_start`:
+    ``scontrol`` (Slurm ``EndTime`` while still in memory; no accounting),
+    ``qstat`` (PBS), ``bjobs`` (LSF), or ``flux jobs`` (Flux).
+    """
+    _started, ended, source, reason = _query_job_times(provider, job_id)
+    if ended and source:
+        return {
+            "ended_at": ended,
+            "ended_at_source": source,
+            "ended_at_reason": None,
+        }
+    return {
+        "ended_at": None,
+        "ended_at_source": None,
+        "ended_at_reason": reason or "end_time_unknown",
+    }
 
 
 def scheduler_job_start(

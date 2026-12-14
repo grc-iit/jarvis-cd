@@ -1203,6 +1203,7 @@ def scheduler_end(
         cause = "cancelled" if state == "CANCELED" else None
     else:
         return None
+    end_time = queues.scheduler_job_end(name, native_id)
     return {
         "schema_version": SCHEDULER_END_SCHEMA,
         "provider": name,
@@ -1212,6 +1213,7 @@ def scheduler_end(
         "cause": cause,
         "said": said[:2048] if said else None,
         "basis": "queue",
+        **end_time,
     }
 
 
@@ -1223,9 +1225,10 @@ def observe_scheduler_end(
     The entry finalizes the record before the scheduler finishes the job, so
     the queue may still show it completing; this asks again every two seconds
     for up to ``wait_seconds``. A job the queue no longer lists gives
-    ``basis: absent`` with no state. Returns None when the queue cannot be
-    read or the job is still completing, so a later read asks again. Never
-    queries scheduler accounting.
+    ``basis: absent`` with no state (still querying the scheduler's in-memory
+    end time when available). Returns None when the queue cannot be read or
+    the job is still completing, so a later read asks again. Never queries
+    scheduler accounting.
     """
     try:
         name = _supported(provider, "query")
@@ -1246,6 +1249,7 @@ def observe_scheduler_end(
         except Exception:
             return None
         if status is None:
+            end_time = queues.scheduler_job_end(name, native_id)
             return {
                 "schema_version": SCHEDULER_END_SCHEMA,
                 "provider": name,
@@ -1255,6 +1259,7 @@ def observe_scheduler_end(
                 "cause": None,
                 "said": None,
                 "basis": "absent",
+                **end_time,
             }
         end = scheduler_end(
             name, native_id, completed.stdout or "", status.state.name, status.message
