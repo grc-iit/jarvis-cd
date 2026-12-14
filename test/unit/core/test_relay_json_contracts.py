@@ -728,3 +728,105 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
     assert lines[0]["kind"] == "failure"
     assert lines[0]["failure_schema"] == "jarvis.failure.v1"
     assert lines[0]["settings"][0]["key"] == "install_tmpdir"
+
+
+def test_scheduler_end_time_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """scheduler_end.ended_at uses the shared scheduler query path for Slurm/PBS/LSF/Flux."""
+    from jarvis_cd.core import queues
+    from jarvis_cd.core.scheduler import SCHEDULER_END_SCHEMA, scheduler_end
+
+    def _completed(rc: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["mock"], returncode=rc, stdout=stdout, stderr=stderr
+        )
+
+    # 1. Slurm completed job in scontrol memory: StartTime + EndTime both from scontrol
+    scontrol_cd = (
+        "JobId=12345 JobName=tiny JobState=COMPLETED Reason=None "
+        "StartTime=2026-12-13T10:00:00 EndTime=2026-12-13T10:00:05\n"
+    )
+    monkeypatch.setattr(queues, "run_query", lambda argv: (_completed(0, scontrol_cd), None))
+    start_doc = queues.scheduler_job_start({"SLURM_JOB_ID": "12345"})
+    assert start_doc is not None
+    assert start_doc["source"] == "scontrol"
+    assert start_doc["started_at"].endswith("Z")
+
+    squeue_cd = "JOBID ST REASON\n12345 CD None\n"
+    end_doc = scheduler_end("slurm", "12345", squeue_cd, "COMPLETED", None)
+    assert end_doc is not None
+    assert end_doc["schema_version"] == SCHEDULER_END_SCHEMA
+    assert end_doc["basis"] == "queue"
+    assert end_doc["native_state"] == "CD"
+    assert end_doc["ended_at"] is not None and end_doc["ended_at"].endswith("Z")
+    assert end_doc["ended_at_source"] == "scontrol"
+    assert end_doc["ended_at_reason"] is None
+
+    # 2. Slurm non-final state in scontrol: projected EndTime is ignored
+    scontrol_run = (
+        "JobId=12345 JobState=RUNNING StartTime=2026-12-13T10:00:00 "
+        "EndTime=2026-12-13T11:00:00\n"
+    )
+    monkeypatch.setattr(queues, "run_query", lambda argv: (_completed(0, scontrol_run), None))
+    running_end = queues.scheduler_job_end("slurm", "12345")
+    assert running_end["ended_at"] is None
+    assert running_end["ended_at_source"] is None
+    assert running_end["ended_at_reason"] == "job_not_ended"
+
+    # 3. Slurm job aged out of scontrol memory: null with reason
+    monkeypatch.setattr(
+        queues,
+        "run_query",
+        lambda argv: (_completed(1, "", "slurm_load_jobs error: Invalid job id specified"), None),
+    )
+    aged_end = scheduler_end("slurm", "12345", squeue_cd, "COMPLETED", None)
+    assert aged_end is not None
+    assert aged_end["ended_at"] is None
+    assert aged_end["ended_at_source"] is None
+    assert aged_end["ended_at_reason"] == "not_in_scheduler"
+
+    # 4. PBS finished job via qstat -xf
+    qstat_f = (
+        "Job Id: 77.pbs\n"
+        "    job_state = F\n"
+        "    stime = Sun Dec 13 10:00:00 2026\n"
+        "    mtime = Sun Dec 13 10:00:12 2026\n"
+    )
+    monkeypatch.setattr(queues, "run_query", lambda argv: (_completed(0, qstat_f), None))
+    pbs_end = queues.scheduler_job_end("pbs", "77.pbs")
+    assert pbs_end["ended_at"] is not None and pbs_end["ended_at"].endswith("Z")
+    assert pbs_end["ended_at_source"] == "qstat"
+    assert pbs_end["ended_at_reason"] is None
+
+    # 5. LSF finished job via bjobs -json
+    bjobs_out = json.dumps({
+        "RECORDS": [{
+            "STAT": "DONE",
+            "START_TIME": "2026-12-13T10:00:00",
+            "FINISH_TIME": "2026-12-13T10:00:09",
+        }]
+    })
+    monkeypatch.setattr(queues, "run_query", lambda argv: (_completed(0, bjobs_out), None))
+    lsf_end = queues.scheduler_job_end("lsf", "88")
+    assert lsf_end["ended_at"] is not None and lsf_end["ended_at"].endswith("Z")
+    assert lsf_end["ended_at_source"] == "bjobs"
+    assert lsf_end["ended_at_reason"] is None
+
+    # 6. Flux inactive job via flux jobs
+    monkeypatch.setattr(
+        queues,
+        "run_query",
+        lambda argv: (_completed(0, "INACTIVE 1765620000.0 1765620007.0\n"), None),
+    )
+    flux_end = queues.scheduler_job_end("flux", "f123")
+    assert flux_end["ended_at"] == "2025-12-13T10:00:07Z"
+    assert flux_end["ended_at_source"] == "flux"
+    assert flux_end["ended_at_reason"] is None
+
+    # 7. Unsupported provider gives null with reason
+    cobalt_end = queues.scheduler_job_end("cobalt", "99")
+    assert cobalt_end == {
+        "ended_at": None,
+        "ended_at_source": None,
+        "ended_at_reason": "unsupported_provider",
+    }
+
