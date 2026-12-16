@@ -683,6 +683,38 @@ def test_install_spack_prepare_decisions_and_exit_contracts(
     bad_doc = _parse_json(bad_proc.stdout)
     assert bad_doc["schema_version"] == "jarvis.refusal.v1"
 
+    # Valid Spack spec with edge attributes (virtual provider) passes ppl check
+    virt_yaml = cwd / "install_virtual_provider.yaml"
+    virt_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "name": "contract_virtual_provider",
+                "scheduler": {"name": "local"},
+                "pkgs": [
+                    {
+                        "pkg_type": "contract_repo.contract_pkg",
+                        "pkg_name": "app",
+                        "install_method": "spack",
+                        "install_query": (
+                            "paraview@5.13.1 +mpi +adios2 +python ~qt "
+                            "^[virtuals=gl] osmesa"
+                        ),
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    virt_proc = _run_jarvis(
+        ["ppl", "check", "yaml", str(virt_yaml), "+json"],
+        env=env,
+        cwd=cwd,
+    )
+    assert virt_proc.returncode == 0, virt_proc.stderr or virt_proc.stdout
+    virt_doc = _parse_json(virt_proc.stdout)
+    assert virt_doc["ok"] is True
+
     # Exit 6: jarvis.failure.v1 with issues.jsonl, settings offers, and JARVIS_SPACK_DECISIONS
     install_dir = tmp_path / "install_failure_ctx"
     ctx = InstallContext(

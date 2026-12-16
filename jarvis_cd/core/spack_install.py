@@ -3150,8 +3150,14 @@ def _node_is_version(node: "SpecNode", name: str, version: str) -> bool:
 
 
 def _query_pins(tokens: Sequence[str], name: str) -> bool:
-    """Whether the query names ``^name`` itself."""
-    return re.search(rf"\^\s*{re.escape(name)}(?![a-z0-9_-])", " ".join(tokens)) is not None
+    """Whether the query names ``^name`` itself (including edge attributes or virtual assignment)."""
+    return (
+        re.search(
+            rf"\^(?:\[[^\]]*\])?\s*(?:[A-Za-z0-9_,-]+=)?(?:[A-Za-z0-9_-]+\.)*{re.escape(name)}(?![a-z0-9_-])",
+            " ".join(tokens),
+        )
+        is not None
+    )
 
 
 class SpackPlanner:

@@ -66,17 +66,21 @@ import os
 import re
 import shlex
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from jarvis_cd.util import stall as _stall
-from jarvis_cd.core.issues import InstallQueryInvalid
 from jarvis_cd.core.spack_install import (
     MPI_NAMES,
     Decisions,
     _utc_now,
     make_issue,
+)
+from jarvis_cd.core.spack_spec import (
+    Requirement,
+    parse_single_requirement,
+    parse_spack_spec,
 )
 
 SCHEMA = "jarvis.site-copies.v1"
@@ -104,31 +108,6 @@ _INFINITE = ("develop", "main", "master", "head", "trunk", "stable")
 
 
 @dataclass
-class Requirement:
-    """One node of a Spack query: namespace, name, versions, variants, compiler."""
-
-    name: Optional[str] = None
-    versions: List[str] = field(default_factory=list)
-    variants: Dict[str, Any] = field(default_factory=dict)
-    compiler: Optional[str] = None
-    hash: Optional[str] = None
-    unparsed: List[str] = field(default_factory=list)
-    #: the recipe repo a fully qualified name gives (``builtin`` of ``builtin.zlib``)
-    namespace: Optional[str] = None
-
-    def text(self) -> str:
-        parts = [(f"{self.namespace}." if self.namespace else "") + (self.name or "")]
-        if self.versions:
-            parts.append("@" + ",".join(self.versions))
-        for key, value in self.variants.items():
-            parts.append(("+" if value else "~") + key if isinstance(value, bool)
-                         else f" {key}={value}")
-        if self.hash:
-            parts.append("/" + self.hash)
-        return "".join(parts)
-
-
-@dataclass
 class Needs:
     """What a site copy must satisfy: the query's root and its ``^`` pins."""
 
@@ -151,7 +130,10 @@ class Needs:
     @property
     def mpi(self) -> Optional[Requirement]:
         for dep in self.deps:
-            if dep.name and dep.name.lower() in _MPI_NAMES | {"mpi"}:
+            if dep.name and (
+                dep.name.lower() in _MPI_NAMES | {"mpi"}
+                or any(v.lower() == "mpi" for v in dep.edge_virtuals)
+            ):
                 return dep
         return None
 
@@ -176,58 +158,9 @@ class Needs:
         }
 
 
-# As Spack's lexer reads a node: a version list or compiler never holds "/",
-# which always starts a DAG hash (``pkg@1.0/abc``, ``pkg%gcc@12/abc``).
-_TOKEN = re.compile(
-    r"\s*(?:"
-    r"(?P<at>@=?[^\s+~%^@/]+)"
-    r"|(?P<plus>\+\+?[A-Za-z0-9_][\w.-]*)"
-    r"|(?P<tilde>~~?[A-Za-z0-9_][\w.-]*)"
-    r"|(?P<pct>%[^\s^/]+)"
-    r"|(?P<hash>/[a-z0-9]+)"
-    r"|(?P<kv>[A-Za-z0-9_][\w.-]*==?[^\s^]+)"
-    r"|(?P<name>[A-Za-z0-9_][\w.-]*)"
-    r")"
-)
-
-
 def parse_requirement(text: str) -> Requirement:
     """One Spack spec node (``name@versions+variant k=v %compiler /hash``)."""
-    req = Requirement()
-    position = 0
-    text = text.strip()
-    while position < len(text):
-        match = _TOKEN.match(text, position)
-        if match is None or match.end() == position:
-            leftover = text[position:].strip()
-            if leftover:
-                req.unparsed.append(leftover)
-            break
-        position = match.end()
-        kind = match.lastgroup
-        value = (match.group(kind) or "").strip()
-        if kind == "at":
-            req.versions.extend(part for part in value[1:].split(",") if part)
-        elif kind == "plus":
-            req.variants[value.lstrip("+")] = True
-        elif kind == "tilde":
-            req.variants[value.lstrip("~")] = False
-        elif kind == "pct":
-            req.compiler = value[1:]
-        elif kind == "hash":
-            req.hash = value[1:]
-        elif kind == "kv":
-            key, _, rest = value.partition("=")
-            req.variants[key] = rest.lstrip("=")
-        elif kind == "name":
-            if req.name is None:
-                # as Spack's parser splits a fully qualified name: the last
-                # dotted part is the package, the rest its repo namespace
-                namespace, _, req.name = value.rpartition(".")
-                req.namespace = namespace or None
-            else:
-                req.unparsed.append(value)
-    return req
+    return parse_single_requirement(text)
 
 
 SPACK_QUERY_EXPECTED = (
@@ -254,97 +187,18 @@ def validate_spack_query(
 ) -> Tuple[Requirement, Tuple[Requirement, ...]]:
     """Parse and strictly validate a Spack spec query for ``spack`` or ``site``.
 
-    Raises :class:`~jarvis_cd.core.issues.InstallQueryInvalid` if the query
-    has unbalanced quotes, an empty root or ``^`` dependency segment, any
-    unreadable remainder (``Requirement.unparsed``), or no root package name.
+    Uses Spack's own parser when JARVIS can reach a Spack checkout, falling
+    back to JARVIS's Spack EBNF grammar otherwise. Raises
+    :class:`~jarvis_cd.core.issues.InstallQueryInvalid` if the query is not a
+    valid single Spack spec with a named root package.
     """
-    raw = str(query or "")
-    expected = _spack_expected(install_method)
-    try:
-        tokens = shlex.split(raw)
-    except ValueError as exc:
-        raise InstallQueryInvalid(
-            query=raw,
-            unreadable=raw.strip(),
-            install_method=install_method,
-            expected=expected,
-            reason=f"Shell quoting error: {exc}.",
-            subject=subject,
-            field=field,
-        ) from exc
-
-    text = " ".join(tokens).strip()
-    if not text:
-        return Requirement(), ()
-
-    segments = text.split("^")
-    root_text = segments[0].strip()
-    if not root_text:
-        raise InstallQueryInvalid(
-            query=raw,
-            unreadable=text,
-            install_method=install_method,
-            expected=expected,
-            reason="Missing root package spec before '^'.",
-            subject=subject,
-            field=field,
-        )
-    root = parse_requirement(root_text)
-    if root.unparsed:
-        raise InstallQueryInvalid(
-            query=raw,
-            unreadable=" ".join(root.unparsed),
-            install_method=install_method,
-            expected=expected,
-            subject=subject,
-            field=field,
-        )
-    if not root.name:
-        raise InstallQueryInvalid(
-            query=raw,
-            unreadable=root_text,
-            install_method=install_method,
-            expected=expected,
-            reason="Missing package name.",
-            subject=subject,
-            field=field,
-        )
-
-    deps: List[Requirement] = []
-    for segment in segments[1:]:
-        dep_text = segment.strip()
-        if not dep_text:
-            raise InstallQueryInvalid(
-                query=raw,
-                unreadable="^",
-                install_method=install_method,
-                expected=expected,
-                reason="Empty dependency spec after '^'.",
-                subject=subject,
-                field=field,
-            )
-        dep = parse_requirement(dep_text)
-        if dep.unparsed:
-            raise InstallQueryInvalid(
-                query=raw,
-                unreadable=" ".join(dep.unparsed),
-                install_method=install_method,
-                expected=expected,
-                subject=subject,
-                field=field,
-            )
-        if not dep.name and not dep.hash:
-            raise InstallQueryInvalid(
-                query=raw,
-                unreadable=dep_text,
-                install_method=install_method,
-                expected=expected,
-                reason="Dependency spec after '^' is missing a package name.",
-                subject=subject,
-                field=field,
-            )
-        deps.append(dep)
-    return root, tuple(deps)
+    return parse_spack_spec(
+        query,
+        install_method=install_method,
+        expected=_spack_expected(install_method),
+        subject=subject,
+        field=field,
+    )
 
 
 def spec_root(query: str) -> Tuple[Optional[str], Optional[str]]:
@@ -1385,6 +1239,23 @@ def assess(copy: Mapping[str, Any], needs: Needs) -> Tuple[bool, str, bool]:
     for dep in needs.deps:
         if dep is needs.mpi or not dep.name:
             continue
+        if dep.direct and (
+            not dep.edge_virtuals
+            or {v.lower() for v in dep.edge_virtuals} <= {"c", "cxx", "fortran"}
+        ):
+            in_deps = isinstance(deps, list) and any(
+                _names_match(str(item.get("name")), dep.name) for item in deps
+            )
+            if not in_deps and copy.get("compiler"):
+                comp = str(copy["compiler"])
+                comp_name, _, comp_ver = comp.partition("@")
+                if not _names_match(comp_name, dep.name):
+                    bad.append(f"it uses compiler {comp}, the package needs %{dep.text()}")
+                elif dep.versions and not versions_satisfied(comp_ver or None, dep.versions):
+                    bad.append(f"it uses compiler {comp}, the package needs %{dep.text()}")
+                else:
+                    good.append(f"it uses compiler {comp}")
+                continue
         if not isinstance(deps, list):
             unknown(f"its dependency ^{dep.text()} can't be checked")
             continue
