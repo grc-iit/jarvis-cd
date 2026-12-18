@@ -115,6 +115,20 @@ def run_logged(argv: Sequence[Any], context, *, env: Optional[Mapping[str, str]]
     return result
 
 
+def _pip_env(prefix: Path) -> dict:
+    """The environment pip runs in: its temp directory beside the env it fills.
+
+    pip unpacks each wheel in the temp directory before moving it into the env.
+    A node's own ``/tmp`` can be full, or small, when the env's file system has
+    room: the install then fails with "No space left on device" for a reason
+    that has nothing to do with the env. Beside the env, the unpacked files are
+    on the file system they are going to, and a full node costs nothing.
+    """
+    scratch = Path(prefix).parent / "pip-tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "TMPDIR": str(scratch)}
+
+
 def _tail(text: Optional[str]) -> str:
     text = (text or "").strip()
     return text[-_TAIL:]
@@ -603,7 +617,8 @@ def pip_run(ppl, pkg_list, context, mode: str) -> Dict[str, Any]:
         tokens = query_tokens(pkg_def)
         context.report_progress(phase="building", current_package=package)
         ran = run_logged([prefix / "bin" / "python", "-m", "pip", "install",
-                          "--disable-pip-version-check", "--no-input", *tokens], context)
+                          "--disable-pip-version-check", "--no-input", *tokens], context,
+                         env=_pip_env(prefix))
         if ran.returncode != 0:
             raise failed(context, "pip_install_failed", "pip", package, " ".join(tokens),
                          f"pip could not install {' '.join(tokens)} for {package}.",
