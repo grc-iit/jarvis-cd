@@ -117,6 +117,7 @@ class FakePip:
     def __call__(self, argv, context, env=None, watched=False):
         argv = [str(item) for item in argv]
         self.calls.append(argv)
+        self.envs = getattr(self, 'envs', []) + [(argv, env)]
         if argv[1:3] == ['-m', 'venv']:
             python = Path(argv[3]) / 'bin' / 'python'
             python.parent.mkdir(parents=True)
@@ -267,6 +268,17 @@ class TestPip(_Case):
         ppl = FakePipeline(self.jarvis, [pkg('pip', 'cowsay', 'a')])
         report = self.check_all(ppl, self.new_context())
         self.assertEqual([issue['kind'] for issue in report['issues']], ['not_installed'])
+
+    def test_pip_unpacks_beside_the_env_not_in_the_nodes_tmp(self):
+        """A node whose own /tmp is full must not fail an install into a disk with room."""
+        ppl = FakePipeline(self.jarvis, [pkg('pip', 'numpy', 'a')])
+        fake = FakePip()
+        self.run_pip(ppl, 'install', fake)
+        [(argv, env)] = [(a, e) for a, e in fake.envs if a[1:4] == ['-m', 'pip', 'install']]
+        prefix = Path(argv[0]).parent.parent
+        self.assertEqual(Path(env['TMPDIR']), prefix.parent / 'pip-tmp')
+        self.assertTrue(Path(env['TMPDIR']).is_dir())
+        self.assertEqual(env['PATH'], os.environ['PATH'])  # the rest of the environment stays
 
     def test_failed_pip_is_typed(self):
         ppl = FakePipeline(self.jarvis, [pkg('pip', 'nope', 'a')])
